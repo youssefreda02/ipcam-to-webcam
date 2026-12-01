@@ -2,7 +2,7 @@
 
 Use a Wi-Fi / IP camera (RTSP) as a **low-delay webcam on Windows**, with about **0.2 s** of delay instead of the 1–2 s you get by routing it through OBS or VLC.
 
-The picture goes into the **"OBS Virtual Camera"** device, so any app that can see that camera can use it: video calls, head-tracking mice, OBS, and so on. OBS itself does not need to run. If OBS isn't installed, the app registers the bundled OBS virtual-camera driver for the current Windows user, with no admin rights needed.
+The picture goes into the **"OBS Virtual Camera"** device, so any app that can see that camera can use it: video calls, head-tracking mice, OBS, and so on. OBS itself does not need to run, or even be installed, because the app brings the OBS virtual-camera driver with it.
 
 It was built to give a head-tracking mouse a wireless camera, where every 100 ms of lag is felt.
 
@@ -40,6 +40,8 @@ What didn't help: UDP instead of TCP, disabling FFmpeg's H.264 parser, and the c
 4. Leave the address on **auto** and press **Connect**. The app scans the local network for the camera in about a second.
 5. In your webcam app, choose **"OBS Virtual Camera"**.
 6. Optionally, tick **Start with Windows**. The app then starts minimized, reconnects on its own, and searches again if the camera's address changes.
+
+On the first run the app installs the camera driver for the whole PC, the same way OBS Studio's installer does. Windows asks once for admin approval. On a PC where a head mouse is the only input, someone may need to click **Yes** with a normal mouse, because the Windows admin prompt usually ignores clicks from other programs. If you say No, the driver is installed for your Windows user only. That's enough for normal programs, but **programs that run as administrator can list the camera without being able to open it** (they fail with "Unable to BindToObject"). The **Install the camera driver for all apps** button fixes that later. The driver files go to `%ProgramData%\IPCamWebcamcam`. If OBS Studio is installed, its own driver is used instead.
 
 Closing the window only minimizes it. **Quit** stops it. Don't start OBS's own Virtual Camera while the app is running, because they share the same device. The password is stored encrypted for your Windows user (DPAPI) in `%APPDATA%\IPCamWebcam`.
 

@@ -155,6 +155,111 @@ def install_vcam_for_user() -> str:
     return "ok"
 
 
+CATEGORY = "{860BB310-5D01-11d0-BD3B-00A0C911CE86}"   # DirectShow video input devices
+MACHINE_VCAM = os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"), "IPCamWebcam", "vcam")
+
+
+def vcam_machine_wide() -> bool:
+    """Registered for the whole PC (64- and 32-bit) with the driver file present.
+    A per-user registration is not enough for programs that run as administrator:
+    Windows never loads per-user COM classes into elevated processes."""
+    for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, rf"SOFTWARE\Classes\CLSID\{OBS_CLSID}\InprocServer32",
+                                0, winreg.KEY_READ | view) as k:
+                if not os.path.exists(os.path.expandvars(winreg.QueryValueEx(k, "")[0])):
+                    return False
+        except OSError:
+            return False
+    return True
+
+
+def _delete_tree(root, sub: str, view: int) -> None:
+    try:
+        with winreg.OpenKey(root, sub, 0, winreg.KEY_ALL_ACCESS | view) as k:
+            while True:
+                try:
+                    child = winreg.EnumKey(k, 0)
+                except OSError:
+                    break
+                _delete_tree(root, sub + "\\" + child, view)
+        winreg.DeleteKeyEx(root, sub, view, 0)
+    except FileNotFoundError:
+        pass
+
+
+def _delete_if_empty(root, sub: str, view: int) -> None:
+    try:
+        with winreg.OpenKey(root, sub, 0, winreg.KEY_READ | view) as k:
+            n_keys, n_vals, _ = winreg.QueryInfoKey(k)
+        if n_keys == 0 and n_vals == 0:
+            winreg.DeleteKeyEx(root, sub, view, 0)
+    except OSError:
+        pass
+
+
+def remove_user_vcam() -> None:
+    """Drop the per-user registration. Must happen BEFORE the machine-wide one:
+    while these per-user keys exist, Windows writes regsvr32's registration into
+    them instead of into HKLM, and programs running as admin still cannot load it."""
+    for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+        _delete_tree(winreg.HKEY_CURRENT_USER, rf"Software\Classes\CLSID\{OBS_CLSID}", view)
+        _delete_tree(winreg.HKEY_CURRENT_USER, rf"Software\Classes\CLSID\{CATEGORY}\Instance\{OBS_CLSID}", view)
+        _delete_if_empty(winreg.HKEY_CURRENT_USER, rf"Software\Classes\CLSID\{CATEGORY}\Instance", view)
+        _delete_if_empty(winreg.HKEY_CURRENT_USER, rf"Software\Classes\CLSID\{CATEGORY}", view)
+
+
+class _ShellExecInfo(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("fMask", ctypes.c_ulong), ("hwnd", wintypes.HWND),
+                ("lpVerb", wintypes.LPCWSTR), ("lpFile", wintypes.LPCWSTR), ("lpParameters", wintypes.LPCWSTR),
+                ("lpDirectory", wintypes.LPCWSTR), ("nShow", ctypes.c_int), ("hInstApp", wintypes.HINSTANCE),
+                ("lpIDList", ctypes.c_void_p), ("lpClass", wintypes.LPCWSTR), ("hkeyClass", wintypes.HKEY),
+                ("dwHotKey", wintypes.DWORD), ("hIcon", wintypes.HANDLE), ("hProcess", wintypes.HANDLE)]
+
+
+def install_vcam_machine_wide() -> str:
+    """Copy the driver to ProgramData and register it for the whole PC, the same way
+    OBS Studio's installer does (regsvr32, 64- and 32-bit). One Windows admin prompt."""
+    src = os.path.join(BUNDLE, "vcam")
+    if not os.path.exists(os.path.join(src, "obs-virtualcam-module64.dll")):
+        return "the driver files are missing from this app folder"
+    os.makedirs(DATA, exist_ok=True)
+    script = os.path.join(DATA, "install_driver.cmd")
+    dst, sysroot = MACHINE_VCAM, os.environ.get("SystemRoot", r"C:\Windows")
+    lines = ["@echo off", f'mkdir "{dst}" 2>nul']
+    for f in ("obs-virtualcam-module64.dll", "obs-virtualcam-module32.dll", "placeholder.png"):
+        lines.append(f'if not exist "{dst}\\{f}" copy /y "{src}\\{f}" "{dst}\\" >nul || exit /b 2')
+    lines += [f'"{sysroot}\\System32\\regsvr32.exe" /s "{dst}\\obs-virtualcam-module64.dll" || exit /b 3',
+              f'"{sysroot}\\SysWOW64\\regsvr32.exe" /s "{dst}\\obs-virtualcam-module32.dll" || exit /b 4',
+              "exit /b 0"]
+    with open(script, "w", encoding="ascii", errors="replace") as fh:
+        fh.write("\r\n".join(lines) + "\r\n")
+    had_user_copy = vcam_installed() and not vcam_machine_wide()
+    remove_user_vcam()
+
+    def restore(msg: str) -> str:
+        if had_user_copy and not vcam_installed():
+            install_vcam_for_user()
+        return msg
+
+    sei = _ShellExecInfo()
+    sei.cbSize, sei.fMask, sei.nShow = ctypes.sizeof(sei), 0x40, 0   # NOCLOSEPROCESS, hidden
+    sei.lpVerb, sei.lpFile, sei.lpParameters = "runas", "cmd.exe", f'/c "{script}"'
+    if not ctypes.windll.shell32.ShellExecuteExW(ctypes.byref(sei)):
+        return restore("the Windows admin prompt was cancelled")
+    k32 = ctypes.windll.kernel32
+    k32.WaitForSingleObject(sei.hProcess, 120_000)
+    code = wintypes.DWORD()
+    k32.GetExitCodeProcess(sei.hProcess, ctypes.byref(code))
+    k32.CloseHandle(sei.hProcess)
+    if code.value != 0:
+        return restore(f"install step {code.value} failed")
+    if not vcam_machine_wide():
+        return restore("Windows did not keep the registration")
+    remove_user_vcam()   # in case anything was written per-user anyway
+    return "ok"
+
+
 def set_autostart(on: bool) -> None:
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
         if on:
@@ -236,6 +341,9 @@ class App:
         self.b_prev.pack(side="left", padx=10)
         tk.Button(btns, text="Quit", command=self.quit, bg=PANEL, fg=MUTED, relief="flat",
                   font=("Segoe UI", 10), width=7).pack(side="left")
+        self.b_drv = tk.Button(root, text="Install the camera driver for all apps (admin)",
+                               command=self.install_machine_wide, bg=PANEL, fg=ACCENT, relief="flat",
+                               font=("Segoe UI", 10, "bold"))
 
         self.status = tk.Label(root, text="", bg=BG, fg=MUTED, font=("Segoe UI", 10), justify="left",
                                wraplength=460, anchor="w")
@@ -252,7 +360,11 @@ class App:
         self.set_status("Enter the camera's RTSP user name and password (on Tapo: the Camera "
                         "Account in the Tapo app), then Connect.", MUTED)
         if not vcam_installed():
-            self.offer_vcam_install()
+            # first run on this PC: install like OBS's installer would (one admin prompt);
+            # if that is refused, fall back to this Windows user only
+            root.after(600, lambda: self.install_machine_wide(first_time=True))
+        elif not vcam_machine_wide():
+            self.b_drv.grid(row=12, column=0, columnspan=3, sticky="w", padx=14, pady=(0, 12))
         if autostart:
             root.iconify()
         if (autostart or self.cfg.get("autostart") or "--connect" in sys.argv) and self.cfg["user"]:
@@ -279,10 +391,34 @@ class App:
         r = install_vcam_for_user()
         log(f"vcam install for user: {r}")
         if r == "ok" and vcam_installed():
-            self.set_status('Installed the virtual camera "OBS Virtual Camera". Now Connect.', OK)
+            self.set_status('Installed "OBS Virtual Camera" for this Windows user. If your webcam app '
+                            "lists it but can't open it (apps that run as administrator), press the "
+                            "driver button below. Then Connect.", OK)
         else:
             self.set_status(f"Could not install the virtual camera ({r}). Install OBS Studio once, "
                             "then open this app again.", BAD)
+
+    def install_machine_wide(self, first_time: bool = False) -> None:
+        self.set_status("Installing the camera driver for all apps. Answer Yes in the Windows prompt.", ACCENT)
+        self.b_drv.config(state="disabled")
+
+        def work():
+            r = install_vcam_machine_wide()
+            log(f"vcam install machine-wide: {r}")
+            self.root.after(0, done, r)
+
+        def done(r):
+            self.b_drv.config(state="normal")
+            if r == "ok":
+                self.b_drv.grid_remove()
+                self.set_status('Camera driver installed for all apps. Restart your webcam app and pick '
+                                '"OBS Virtual Camera".', OK)
+            elif first_time:
+                self.offer_vcam_install()
+                self.b_drv.grid(row=12, column=0, columnspan=3, sticky="w", padx=14, pady=(0, 12))
+            else:
+                self.set_status(f"Driver install did not finish: {r}.", BAD)
+        threading.Thread(target=work, daemon=True).start()
 
     def on_autostart(self) -> None:
         set_autostart(self.v_auto.get())
