@@ -18,6 +18,21 @@ FFMPEG_OPTS = ("rtsp_transport;tcp|fflags;{fflags}|max_delay;0|reorder_queue_siz
                "|probesize;32768|analyzeduration;0")
 
 
+def fit(cv2, f, size):
+    """Centre-crop to the target shape (keeps the face large), then resize."""
+    tw, th = size
+    h, w = f.shape[:2]
+    if w * th > h * tw:
+        nw = h * tw // th
+        x = (w - nw) // 2
+        f = f[:, x:x + nw]
+    elif w * th < h * tw:
+        nh = w * th // tw
+        y = (h - nh) // 2
+        f = f[y:y + nh]
+    return cv2.resize(f, (tw, th), interpolation=cv2.INTER_AREA)
+
+
 class Bridge:
     def __init__(self, url: str, fflags: str = "nobuffer", vcam_fps: int = 30,
                  out_size: tuple[int, int] | None = None, log=print):
@@ -113,7 +128,7 @@ class Bridge:
                         self.error = "stream stopped, reconnecting"
                         break
                     if self.out_size and (f.shape[1], f.shape[0]) != self.out_size:
-                        f = cv2.resize(f, self.out_size, interpolation=cv2.INTER_AREA)
+                        f = fit(cv2, f, self.out_size)
                     h, w = f.shape[:2]
                     if self.cam is None or (self.cam.width, self.cam.height) != (w, h):
                         self._open_vcam(w, h)

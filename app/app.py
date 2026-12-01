@@ -50,6 +50,13 @@ PRESETS = [
     ("Other (type the path)", ""),
 ]
 
+# What the virtual webcam offers to other apps: (label, size or None = camera's own, fps)
+OUTPUTS = [
+    ("640x480 at 30 fps - most compatible", (640, 480), 30),
+    ("1280x720 at 30 fps", (1280, 720), 30),
+    ("Camera's own size at 60 fps - lowest delay", None, 60),
+]
+
 # warm palette
 BG, PANEL, FG, MUTED = "#1c1712", "#2a221b", "#f3e9dc", "#b9a894"
 ACCENT, OK, BAD = "#e8833a", "#9bc46b", "#e0604a"
@@ -306,6 +313,8 @@ class App:
         self.v_preset = tk.StringVar(value=next((n for n, p in PRESETS if p == self.v_path.get()),
                                                 PRESETS[-1][0]))
         self.v_auto = tk.BooleanVar(value=bool(self.cfg.get("autostart")))
+        self.v_out = tk.StringVar(value=self.cfg.get("output") if self.cfg.get("output") in
+                                  [o[0] for o in OUTPUTS] else OUTPUTS[0][0])
 
         lab = dict(bg=BG, fg=FG, font=("Segoe UI", 11))
         ent = dict(bg=PANEL, fg=FG, insertbackground=FG, relief="flat", font=("Segoe UI", 11), width=24)
@@ -329,9 +338,14 @@ class App:
         tk.Entry(root, textvariable=self.v_path, **ent).grid(row=6, column=1, sticky="w", **pad)
         tk.Label(root, text="sub stream = fastest", bg=BG, fg=MUTED, font=("Segoe UI", 9)).grid(
             row=6, column=2, sticky="w")
+        tk.Label(root, text="Webcam picture", **lab).grid(row=7, column=0, sticky="w", **pad)
+        cbo = ttk.Combobox(root, textvariable=self.v_out, values=[o[0] for o in OUTPUTS],
+                           state="readonly", width=34, font=("Segoe UI", 10))
+        cbo.grid(row=7, column=1, columnspan=2, sticky="w", **pad)
+        cbo.bind("<<ComboboxSelected>>", self.on_output)
 
         btns = tk.Frame(root, bg=BG)
-        btns.grid(row=7, column=0, columnspan=3, sticky="w", padx=14, pady=(10, 4))
+        btns.grid(row=8, column=0, columnspan=3, sticky="w", padx=14, pady=(10, 4))
         self.b_conn = tk.Button(btns, text="Connect", command=self.toggle_connect, bg=ACCENT, fg="#1c1712",
                                 activebackground="#f09a55", relief="flat", font=("Segoe UI", 12, "bold"),
                                 width=12)
@@ -347,15 +361,15 @@ class App:
 
         self.status = tk.Label(root, text="", bg=BG, fg=MUTED, font=("Segoe UI", 10), justify="left",
                                wraplength=460, anchor="w")
-        self.status.grid(row=8, column=0, columnspan=3, sticky="w", padx=14, pady=(6, 2))
+        self.status.grid(row=9, column=0, columnspan=3, sticky="w", padx=14, pady=(6, 2))
         tk.Checkbutton(root, text="Start with Windows and connect by itself", variable=self.v_auto,
                        command=self.on_autostart, bg=BG, fg=FG, selectcolor=PANEL, activebackground=BG,
                        activeforeground=FG, font=("Segoe UI", 10)).grid(
-            row=9, column=0, columnspan=3, sticky="w", padx=10)
+            row=10, column=0, columnspan=3, sticky="w", padx=10)
         tk.Label(root, text='In your webcam app, pick the camera "OBS Virtual Camera".', bg=BG, fg=MUTED,
-                 font=("Segoe UI", 9)).grid(row=10, column=0, columnspan=3, sticky="w", padx=14, pady=(0, 4))
+                 font=("Segoe UI", 9)).grid(row=11, column=0, columnspan=3, sticky="w", padx=14, pady=(0, 4))
         self.preview = tk.Label(root, bg=BG)
-        self.preview.grid(row=11, column=0, columnspan=3, padx=14, pady=(0, 12))
+        self.preview.grid(row=12, column=0, columnspan=3, padx=14, pady=(0, 12))
 
         self.set_status("Enter the camera's RTSP user name and password (on Tapo: the Camera "
                         "Account in the Tapo app), then Connect.", MUTED)
@@ -364,7 +378,7 @@ class App:
             # if that is refused, fall back to this Windows user only
             root.after(600, lambda: self.install_machine_wide(first_time=True))
         elif not vcam_machine_wide():
-            self.b_drv.grid(row=12, column=0, columnspan=3, sticky="w", padx=14, pady=(0, 12))
+            self.b_drv.grid(row=13, column=0, columnspan=3, sticky="w", padx=14, pady=(0, 12))
         if autostart:
             root.iconify()
         if (autostart or self.cfg.get("autostart") or "--connect" in sys.argv) and self.cfg["user"]:
@@ -381,6 +395,13 @@ class App:
         path = dict(PRESETS)[self.v_preset.get()]
         if path:
             self.v_path.set(path)
+
+    def on_output(self, _event=None) -> None:
+        self.cfg["output"] = self.v_out.get()
+        save_cfg(self.cfg)
+        if self.want_live and not self.busy:   # apply now: reconnect with the new picture
+            self.disconnect()
+            self.root.after(800, self.connect)
 
     def toggle_pw(self) -> None:
         self.e_pw.config(show="" if self.e_pw.cget("show") else "*")
@@ -415,7 +436,7 @@ class App:
                                 '"OBS Virtual Camera".', OK)
             elif first_time:
                 self.offer_vcam_install()
-                self.b_drv.grid(row=12, column=0, columnspan=3, sticky="w", padx=14, pady=(0, 12))
+                self.b_drv.grid(row=13, column=0, columnspan=3, sticky="w", padx=14, pady=(0, 12))
             else:
                 self.set_status(f"Driver install did not finish: {r}.", BAD)
         threading.Thread(target=work, daemon=True).start()
@@ -439,7 +460,7 @@ class App:
         if not path:
             self.set_status("Type the stream path (from the camera's manual), or pick a camera type.", BAD)
             return
-        self.cfg.update(user=user, password=pw, path=path)
+        self.cfg.update(user=user, password=pw, path=path, output=self.v_out.get())
         self.cfg.pop("stream", None)
         ip = self.v_ip.get().strip()
         self.cfg["ip_manual"] = "" if ip.lower() in ("", "auto") else ip
@@ -469,7 +490,8 @@ class App:
             url = f"rtsp://{cred}{host}/{self.cfg['path']}"
             if self.bridge:
                 self.bridge.stop()
-            self.bridge = Bridge(url, fflags="nobuffer", vcam_fps=60, log=log)
+            _, size, fps = next((o for o in OUTPUTS if o[0] == self.cfg.get("output")), OUTPUTS[0])
+            self.bridge = Bridge(url, fflags="nobuffer", vcam_fps=fps, out_size=size, log=log)
             self.bridge.start()
             self.err_since = 0.0
             log(f"connecting to {ip} /{self.cfg['path']}")

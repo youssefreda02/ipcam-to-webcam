@@ -37,9 +37,12 @@ What didn't help: UDP instead of TCP, disabling FFmpeg's H.264 parser, and the c
 1. Download the zip from [Releases](../../releases), unzip it anywhere, and run `IPCamWebcam.exe`.
 2. Enter the camera's RTSP user name and password. On Tapo, that's the **Camera Account** under Advanced Settings in the Tapo app, not the cloud login.
 3. Pick the **camera type**, or choose "Other" and type the stream path. Sub streams have the least delay.
-4. Leave the address on **auto** and press **Connect**. The app scans the local network for the camera in about a second.
-5. In your webcam app, choose **"OBS Virtual Camera"**.
-6. Optionally, tick **Start with Windows**. The app then starts minimized, reconnects on its own, and searches again if the camera's address changes.
+4. Pick the **Webcam picture**:
+   - **640x480 at 30 fps** is the default and the most compatible, since older webcam programs expect it. The centre of the camera picture is cropped to 4:3, which keeps faces large.
+   - **Camera's own size at 60 fps** has the lowest delay (the 225 ms above), for apps that accept it.
+5. Leave the address on **auto** and press **Connect**. The app scans the local network for the camera in about a second.
+6. In your webcam app, choose **"OBS Virtual Camera"**.
+7. Optionally, tick **Start with Windows**. The app then starts minimized, reconnects on its own, and searches again if the camera's address changes.
 
 On the first run the app installs the camera driver for the whole PC, the same way OBS Studio's installer does. Windows asks once for admin approval. On a PC where a head mouse is the only input, someone may need to click **Yes** with a normal mouse, because the Windows admin prompt usually ignores clicks from other programs. If you say No, the driver is installed for your Windows user only. That's enough for normal programs, but **programs that run as administrator can list the camera without being able to open it** (they fail with "Unable to BindToObject"). The **Install the camera driver for all apps** button fixes that later. The driver files go to `%ProgramData%\IPCamWebcamcam`. If OBS Studio is installed, its own driver is used instead.
 
