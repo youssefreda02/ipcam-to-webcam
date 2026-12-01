@@ -1,0 +1,21 @@
+IPCam to Webcam is licensed under the GNU General Public License v2 (see LICENSE).
+The Windows build bundles these third-party components:
+
+OBS Studio virtual camera driver (obs-virtualcam-module32.dll, obs-virtualcam-module64.dll, placeholder.png)
+  Version 33.0.3, GPL-2.0-or-later
+  Source: https://github.com/obsproject/obs-studio/tree/33.0.3/plugins/win-dshow
+
+pyvirtualcam, GPL-2.0
+  Source: https://github.com/letmaik/pyvirtualcam
+
+OpenCV (opencv-python), Apache-2.0; includes an LGPL build of FFmpeg
+  Source: https://github.com/opencv/opencv-python
+
+NumPy, BSD-3-Clause
+  Source: https://github.com/numpy/numpy
+
+Python, PSF License Agreement
+  Source: https://www.python.org/
+
+PyInstaller bootloader, GPL-2.0-or-later with the bootloader exception
+  Source: https://github.com/pyinstaller/pyinstaller

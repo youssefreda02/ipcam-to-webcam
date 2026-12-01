@@ -1,0 +1,8 @@
+__pycache__/
+build/
+dist/
+app/vcam/
+runs/
+calib.jpg
+*.spec
+*.zip

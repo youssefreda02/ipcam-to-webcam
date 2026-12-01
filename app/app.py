@@ -1,0 +1,428 @@
+"""IPCam to Webcam: a Wi-Fi / IP camera (RTSP) as a low-delay webcam on Windows.
+
+The picture goes into the "OBS Virtual Camera" device, so any webcam app can use it.
+OBS itself does not need to run; if OBS is not installed, the bundled driver is
+registered for the current Windows user (no admin).
+
+    IPCamWebcam.exe              open the window
+    IPCamWebcam.exe --autostart  start minimized and connect (used by "Start with Windows")
+"""
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import socket
+import sys
+import threading
+import time
+import tkinter as tk
+import urllib.parse
+import winreg
+from ctypes import wintypes
+from tkinter import ttk
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from bridge import Bridge  # noqa: E402
+from discover import find_camera  # noqa: E402
+
+APP = "IPCam to Webcam"
+RUN_NAME = "IPCamWebcam"
+DATA = os.path.join(os.environ.get("APPDATA", HERE), "IPCamWebcam")
+CFG = os.path.join(DATA, "config.json")
+LOG = os.path.join(DATA, "log.txt")
+OBS_CLSID = "{A3FCE0F5-3493-419F-958A-ABA1250EC20B}"
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+BUNDLE = getattr(sys, "_MEIPASS", HERE)
+
+# RTSP paths per brand. Only TP-Link Tapo (C200) has been tested; the others
+# follow the vendors' published URL formats.
+PRESETS = [
+    ("TP-Link Tapo - fast (sub stream)", "stream2"),
+    ("TP-Link Tapo - HD (main stream)", "stream1"),
+    ("Hikvision - sub stream", "Streaming/Channels/102"),
+    ("Hikvision - main stream", "Streaming/Channels/101"),
+    ("Dahua / Amcrest / Imou - sub stream", "cam/realmonitor?channel=1&subtype=1"),
+    ("Dahua / Amcrest / Imou - main stream", "cam/realmonitor?channel=1&subtype=0"),
+    ("Reolink - sub stream", "h264Preview_01_sub"),
+    ("Reolink - main stream", "h264Preview_01_main"),
+    ("Other (type the path)", ""),
+]
+
+# warm palette
+BG, PANEL, FG, MUTED = "#1c1712", "#2a221b", "#f3e9dc", "#b9a894"
+ACCENT, OK, BAD = "#e8833a", "#9bc46b", "#e0604a"
+
+
+# ---------------------------------------------------------------- small helpers
+def log(msg: str) -> None:
+    os.makedirs(DATA, exist_ok=True)
+    try:
+        if os.path.exists(LOG) and os.path.getsize(LOG) > 1_000_000:
+            os.replace(LOG, LOG + ".old")
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+    except OSError:
+        pass
+
+
+class _Blob(ctypes.Structure):
+    _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+
+def _dpapi(data: bytes, protect: bool) -> bytes:
+    """Windows DPAPI: only this Windows user on this PC can read it back."""
+    crypt = ctypes.windll.crypt32
+    buf = ctypes.create_string_buffer(data, len(data))
+    blob_in, blob_out = _Blob(len(data), buf), _Blob()
+    fn = crypt.CryptProtectData if protect else crypt.CryptUnprotectData
+    if not fn(ctypes.byref(blob_in), None, None, None, None, 0, ctypes.byref(blob_out)):
+        raise OSError("DPAPI failed")
+    try:
+        return ctypes.string_at(blob_out.pbData, blob_out.cbData)
+    finally:
+        ctypes.windll.kernel32.LocalFree(blob_out.pbData)
+
+
+def load_cfg() -> dict:
+    cfg = {"user": "", "password": "", "ip": "", "ip_manual": "", "path": "stream2", "autostart": False}
+    try:
+        with open(CFG, encoding="utf-8") as f:
+            cfg.update(json.load(f))
+        if cfg.get("password_dpapi"):
+            cfg["password"] = _dpapi(bytes.fromhex(cfg.pop("password_dpapi")), False).decode()
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def save_cfg(cfg: dict) -> None:
+    os.makedirs(DATA, exist_ok=True)
+    out = {k: v for k, v in cfg.items() if k != "password"}
+    out["password_dpapi"] = _dpapi(cfg.get("password", "").encode(), True).hex()
+    with open(CFG, "w", encoding="utf-8") as f:
+        json.dump(out, f, indent=1)
+
+
+def vcam_installed() -> bool:
+    """Registered (by OBS Studio or by us) and the driver file is really there."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, rf"CLSID\{OBS_CLSID}\InprocServer32") as k:
+            path = os.path.expandvars(winreg.QueryValueEx(k, "")[0])
+        return os.path.exists(path)
+    except OSError:
+        return False
+
+
+def install_vcam_for_user() -> str:
+    """Register the bundled OBS virtual-camera driver for this Windows user (no admin)."""
+    dll = os.path.join(BUNDLE, "vcam", "obs-virtualcam-module64.dll")
+    if not os.path.exists(dll):
+        return "the driver file is missing from this app folder"
+    advapi = ctypes.windll.advapi32
+    advapi.RegOverridePredefKey.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    ctypes.windll.ole32.CoInitialize(None)
+    key = winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, r"Software\Classes", 0, winreg.KEY_ALL_ACCESS)
+    hkcr = wintypes.HANDLE(0xFFFFFFFF80000000)
+    if advapi.RegOverridePredefKey(hkcr, wintypes.HANDLE(key.handle)):
+        return "could not redirect the registry"
+    try:
+        hr = ctypes.WinDLL(dll).DllRegisterServer()
+    finally:
+        advapi.RegOverridePredefKey(hkcr, None)
+    if hr < 0:
+        return f"driver refused (0x{hr & 0xFFFFFFFF:08X})"
+    # same entries for 32-bit programs, pointing at the 32-bit driver
+    dll32 = os.path.join(BUNDLE, "vcam", "obs-virtualcam-module32.dll")
+    if os.path.exists(dll32):
+        try:
+            cat = r"Software\Classes\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance" + "\\" + OBS_CLSID
+            w64, w32 = winreg.KEY_READ | winreg.KEY_WOW64_64KEY, winreg.KEY_ALL_ACCESS | winreg.KEY_WOW64_32KEY
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, cat, 0, w64) as src, \
+                    winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, cat, 0, w32) as dst:
+                for name in ("FriendlyName", "CLSID", "FilterData"):
+                    val, typ = winreg.QueryValueEx(src, name)
+                    winreg.SetValueEx(dst, name, 0, typ, val)
+            srv = rf"Software\Classes\CLSID\{OBS_CLSID}"
+            with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, srv, 0, w32) as k:
+                winreg.SetValueEx(k, "", 0, winreg.REG_SZ, "OBS Virtual Camera")
+            with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, srv + r"\InprocServer32", 0, w32) as k:
+                winreg.SetValueEx(k, "", 0, winreg.REG_SZ, dll32)
+                winreg.SetValueEx(k, "ThreadingModel", 0, winreg.REG_SZ, "Both")
+        except OSError as e:
+            log(f"32-bit registration skipped: {e}")
+    return "ok"
+
+
+def set_autostart(on: bool) -> None:
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+        if on:
+            if getattr(sys, "frozen", False):
+                cmd = f'"{sys.executable}" --autostart'
+            else:
+                pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+                cmd = f'"{pyw}" "{os.path.abspath(__file__)}" --autostart'
+            winreg.SetValueEx(k, RUN_NAME, 0, winreg.REG_SZ, cmd)
+        else:
+            try:
+                winreg.DeleteValue(k, RUN_NAME)
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------- the window
+class App:
+    def __init__(self, root: tk.Tk, autostart: bool):
+        self.root = root
+        self.cfg = load_cfg()
+        self.bridge: Bridge | None = None
+        self.busy = False
+        self.want_live = False
+        self.err_since = 0.0
+        self.preview_on = False
+        self.photo = None
+
+        root.title(APP)
+        root.configure(bg=BG)
+        root.resizable(False, False)
+        root.protocol("WM_DELETE_WINDOW", root.iconify)   # X = minimize; Quit stops it
+
+        pad = dict(padx=14, pady=4)
+        tk.Label(root, text=APP, bg=BG, fg=ACCENT, font=("Segoe UI", 18, "bold")).grid(
+            row=0, column=0, columnspan=3, sticky="w", padx=14, pady=(12, 0))
+        tk.Label(root, text="Wi-Fi / IP camera as a fast webcam", bg=BG, fg=MUTED,
+                 font=("Segoe UI", 10)).grid(row=1, column=0, columnspan=3, sticky="w", padx=14)
+
+        self.v_user = tk.StringVar(value=self.cfg["user"])
+        self.v_pw = tk.StringVar(value=self.cfg["password"])
+        self.v_ip = tk.StringVar(value=self.cfg.get("ip_manual") or "auto")
+        self.v_path = tk.StringVar(value=self.cfg.get("path") or self.cfg.get("stream") or "stream2")
+        self.v_preset = tk.StringVar(value=next((n for n, p in PRESETS if p == self.v_path.get()),
+                                                PRESETS[-1][0]))
+        self.v_auto = tk.BooleanVar(value=bool(self.cfg.get("autostart")))
+
+        lab = dict(bg=BG, fg=FG, font=("Segoe UI", 11))
+        ent = dict(bg=PANEL, fg=FG, insertbackground=FG, relief="flat", font=("Segoe UI", 11), width=24)
+        tk.Label(root, text="Camera user name", **lab).grid(row=2, column=0, sticky="w", **pad)
+        tk.Entry(root, textvariable=self.v_user, **ent).grid(row=2, column=1, sticky="w", **pad)
+        tk.Label(root, text="Camera password", **lab).grid(row=3, column=0, sticky="w", **pad)
+        self.e_pw = tk.Entry(root, textvariable=self.v_pw, show="*", **ent)
+        self.e_pw.grid(row=3, column=1, sticky="w", **pad)
+        tk.Button(root, text="show", command=self.toggle_pw, bg=PANEL, fg=MUTED, relief="flat",
+                  font=("Segoe UI", 9)).grid(row=3, column=2, sticky="w")
+        tk.Label(root, text="Camera address", **lab).grid(row=4, column=0, sticky="w", **pad)
+        tk.Entry(root, textvariable=self.v_ip, **ent).grid(row=4, column=1, sticky="w", **pad)
+        tk.Label(root, text="auto = find it", bg=BG, fg=MUTED, font=("Segoe UI", 9)).grid(row=4, column=2, sticky="w")
+
+        tk.Label(root, text="Camera type", **lab).grid(row=5, column=0, sticky="w", **pad)
+        cb = ttk.Combobox(root, textvariable=self.v_preset, values=[n for n, _ in PRESETS],
+                          state="readonly", width=34, font=("Segoe UI", 10))
+        cb.grid(row=5, column=1, columnspan=2, sticky="w", **pad)
+        cb.bind("<<ComboboxSelected>>", self.on_preset)
+        tk.Label(root, text="Stream path", **lab).grid(row=6, column=0, sticky="w", **pad)
+        tk.Entry(root, textvariable=self.v_path, **ent).grid(row=6, column=1, sticky="w", **pad)
+        tk.Label(root, text="sub stream = fastest", bg=BG, fg=MUTED, font=("Segoe UI", 9)).grid(
+            row=6, column=2, sticky="w")
+
+        btns = tk.Frame(root, bg=BG)
+        btns.grid(row=7, column=0, columnspan=3, sticky="w", padx=14, pady=(10, 4))
+        self.b_conn = tk.Button(btns, text="Connect", command=self.toggle_connect, bg=ACCENT, fg="#1c1712",
+                                activebackground="#f09a55", relief="flat", font=("Segoe UI", 12, "bold"),
+                                width=12)
+        self.b_conn.pack(side="left")
+        self.b_prev = tk.Button(btns, text="Show preview", command=self.toggle_preview, bg=PANEL, fg=FG,
+                                relief="flat", font=("Segoe UI", 10), width=13)
+        self.b_prev.pack(side="left", padx=10)
+        tk.Button(btns, text="Quit", command=self.quit, bg=PANEL, fg=MUTED, relief="flat",
+                  font=("Segoe UI", 10), width=7).pack(side="left")
+
+        self.status = tk.Label(root, text="", bg=BG, fg=MUTED, font=("Segoe UI", 10), justify="left",
+                               wraplength=460, anchor="w")
+        self.status.grid(row=8, column=0, columnspan=3, sticky="w", padx=14, pady=(6, 2))
+        tk.Checkbutton(root, text="Start with Windows and connect by itself", variable=self.v_auto,
+                       command=self.on_autostart, bg=BG, fg=FG, selectcolor=PANEL, activebackground=BG,
+                       activeforeground=FG, font=("Segoe UI", 10)).grid(
+            row=9, column=0, columnspan=3, sticky="w", padx=10)
+        tk.Label(root, text='In your webcam app, pick the camera "OBS Virtual Camera".', bg=BG, fg=MUTED,
+                 font=("Segoe UI", 9)).grid(row=10, column=0, columnspan=3, sticky="w", padx=14, pady=(0, 4))
+        self.preview = tk.Label(root, bg=BG)
+        self.preview.grid(row=11, column=0, columnspan=3, padx=14, pady=(0, 12))
+
+        self.set_status("Enter the camera's RTSP user name and password (on Tapo: the Camera "
+                        "Account in the Tapo app), then Connect.", MUTED)
+        if not vcam_installed():
+            self.offer_vcam_install()
+        if autostart:
+            root.iconify()
+        if (autostart or self.cfg.get("autostart") or "--connect" in sys.argv) and self.cfg["user"]:
+            root.after(300, self.connect)
+        if "--preview" in sys.argv:
+            root.after(400, self.toggle_preview)
+        root.after(300, self.tick)
+
+    # -------------------------------------------------------------- actions
+    def set_status(self, text: str, color: str = MUTED) -> None:
+        self.status.config(text=text, fg=color)
+
+    def on_preset(self, _event=None) -> None:
+        path = dict(PRESETS)[self.v_preset.get()]
+        if path:
+            self.v_path.set(path)
+
+    def toggle_pw(self) -> None:
+        self.e_pw.config(show="" if self.e_pw.cget("show") else "*")
+
+    def offer_vcam_install(self) -> None:
+        self.set_status("OBS Virtual Camera is not installed on this PC. Installing it for this "
+                        "Windows user ...", BAD)
+        r = install_vcam_for_user()
+        log(f"vcam install for user: {r}")
+        if r == "ok" and vcam_installed():
+            self.set_status('Installed the virtual camera "OBS Virtual Camera". Now Connect.', OK)
+        else:
+            self.set_status(f"Could not install the virtual camera ({r}). Install OBS Studio once, "
+                            "then open this app again.", BAD)
+
+    def on_autostart(self) -> None:
+        set_autostart(self.v_auto.get())
+        self.cfg["autostart"] = self.v_auto.get()
+        save_cfg(self.cfg)
+
+    def toggle_connect(self) -> None:
+        if self.want_live:
+            self.disconnect()
+        else:
+            self.connect()
+
+    def connect(self) -> None:
+        if self.busy:
+            return
+        user, pw = self.v_user.get().strip(), self.v_pw.get()
+        path = self.v_path.get().strip().lstrip("/")
+        if not path:
+            self.set_status("Type the stream path (from the camera's manual), or pick a camera type.", BAD)
+            return
+        self.cfg.update(user=user, password=pw, path=path)
+        self.cfg.pop("stream", None)
+        ip = self.v_ip.get().strip()
+        self.cfg["ip_manual"] = "" if ip.lower() in ("", "auto") else ip
+        hint = self.cfg["ip_manual"] or self.cfg.get("ip", "")
+        self.want_live = True
+        self.busy = True
+        self.b_conn.config(text="Disconnect")
+        self.set_status("Looking for the camera ...", ACCENT)
+        threading.Thread(target=self._find_and_start, args=(user, pw, hint), daemon=True).start()
+
+    def _find_and_start(self, user: str, pw: str, hint: str) -> None:
+        try:
+            ip, msg = find_camera(user, pw, hint, path=self.cfg["path"],
+                                  log=lambda m: self.root.after(0, self.set_status, m.capitalize(), ACCENT))
+            if not self.want_live:
+                return
+            if not ip:
+                log(f"find: {msg}")
+                self.root.after(0, self._failed, msg)
+                return
+            self.cfg["ip"] = ip
+            save_cfg(self.cfg)
+            cred = ""
+            if user:
+                cred = urllib.parse.quote(user, safe="") + (":" + urllib.parse.quote(pw, safe="") if pw else "") + "@"
+            host = ip if ":" in ip else f"{ip}:554"
+            url = f"rtsp://{cred}{host}/{self.cfg['path']}"
+            if self.bridge:
+                self.bridge.stop()
+            self.bridge = Bridge(url, fflags="nobuffer", vcam_fps=60, log=log)
+            self.bridge.start()
+            self.err_since = 0.0
+            log(f"connecting to {ip} /{self.cfg['path']}")
+        finally:
+            self.busy = False
+
+    def _failed(self, msg: str) -> None:
+        self.want_live = False
+        self.b_conn.config(text="Connect")
+        self.set_status(msg, BAD)
+
+    def disconnect(self) -> None:
+        self.want_live = False
+        self.b_conn.config(text="Connect")
+        b, self.bridge = self.bridge, None
+        if b:
+            threading.Thread(target=b.stop, daemon=True).start()
+        self.set_status("Disconnected. Webcam apps will show the OBS logo until you Connect again.", MUTED)
+
+    def toggle_preview(self) -> None:
+        self.preview_on = not self.preview_on
+        self.b_prev.config(text="Hide preview" if self.preview_on else "Show preview")
+        if not self.preview_on:
+            self.preview.config(image="")
+            self.photo = None
+
+    def quit(self) -> None:
+        self.want_live = False
+        if self.bridge:
+            self.bridge.stop()
+        self.root.destroy()
+
+    # -------------------------------------------------------------- 4x a second
+    def tick(self) -> None:
+        b = self.bridge
+        if b and self.want_live:
+            if b.state == "live":
+                self.err_since = 0.0
+                self.set_status(f"LIVE  {b.fps:4.1f} fps  {b.size[0]}x{b.size[1]}  from {self.cfg['ip']}\n"
+                                f'Webcam name: "OBS Virtual Camera".', OK)
+            elif b.state == "error":
+                msg = b.error
+                if "could not be started" in msg or "in use" in msg:
+                    msg = "OBS's own Virtual Camera is running. Stop it in OBS (or close OBS)."
+                self.set_status(f"Problem: {msg}  (retrying)", BAD)
+                self.err_since = self.err_since or time.time()
+            else:
+                self.set_status(f"Connecting to {self.cfg['ip']} ... {b.error}", ACCENT)
+                self.err_since = self.err_since or time.time()
+            # camera got a new address (router restarted)? search again after 15 s of trouble
+            if self.err_since and time.time() - self.err_since > 15 and not self.busy \
+                    and "OBS" not in self.status.cget("text"):
+                log("no picture for 15 s, searching for the camera again")
+                self.err_since = 0.0
+                self.busy = True
+                threading.Thread(target=self._find_and_start,
+                                 args=(self.cfg["user"], self.cfg["password"], ""), daemon=True).start()
+            if self.preview_on and b._last is not None:
+                import cv2
+                f = b._last
+                small = cv2.resize(f, (448, int(448 * f.shape[0] / f.shape[1])), interpolation=cv2.INTER_AREA)
+                ok, ppm = cv2.imencode(".ppm", small)
+                if ok:
+                    self.photo = tk.PhotoImage(data=ppm.tobytes(), format="PPM")
+                    self.preview.config(image=self.photo)
+        self.root.after(250 if not self.preview_on else 66, self.tick)
+
+
+def main() -> None:
+    autostart = "--autostart" in sys.argv
+    try:  # one copy only
+        lock = socket.socket()
+        lock.bind(("127.0.0.1", 47331))
+    except OSError:
+        if not autostart:
+            ctypes.windll.user32.MessageBoxW(None, f"{APP} is already running (check the taskbar).",
+                                             APP, 0x40)
+        return
+    try:
+        ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x8000)
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except (AttributeError, OSError):
+        pass
+    log("start" + (" (autostart)" if autostart else ""))
+    root = tk.Tk()
+    App(root, autostart)
+    root.mainloop()
+    lock.close()
+
+
+if __name__ == "__main__":
+    main()

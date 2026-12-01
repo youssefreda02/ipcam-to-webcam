@@ -1,0 +1,5 @@
+opencv-python>=4.8
+numpy
+pyvirtualcam>=0.11
+# only for tools/latency_test.py and tools/calib_view.py
+pygame>=2.1
