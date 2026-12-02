@@ -1,0 +1,10 @@
+LIBRARY ipcam_vcam
+EXPORTS
+    DllCanUnloadNow PRIVATE
+    DllGetClassObject PRIVATE
+    DllRegisterServer PRIVATE
+    DllUnregisterServer PRIVATE
+    VCamCreate
+    VCamRemove
+    InstallW
+    UninstallW

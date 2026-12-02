@@ -1,4 +1,7 @@
-"""Wi-Fi camera (RTSP) -> OBS Virtual Camera, with as little delay as possible.
+"""Wi-Fi camera (RTSP) -> webcams, with as little delay as possible.
+
+Every frame goes to "IPCam Webcam" (Windows 11 virtual camera, seen by every app
+like a USB webcam) and to "OBS Virtual Camera" (older DirectShow-only camera).
 
 What keeps it fast (each one measured with camera/latency_test.py):
   * one decoder thread: OpenCV's default (one per CPU) holds ~1 frame per thread
@@ -35,7 +38,7 @@ def fit(cv2, f, size):
 
 class Bridge:
     def __init__(self, url: str, fflags: str = "nobuffer", vcam_fps: int = 30,
-                 out_size: tuple[int, int] | None = None, log=print):
+                 out_size: tuple[int, int] | None = None, log=print, obs: bool = True, win11: bool = True):
         self.url = url
         self.fflags = fflags
         self.vcam_fps = vcam_fps
@@ -52,6 +55,13 @@ class Bridge:
         self._last = None
         self._last_sent = 0.0
         self._lock = threading.Lock()
+        self.use_obs = obs
+        self.obs_error = ""
+        self.w11 = None
+        if win11:
+            import win11cam
+            if win11cam.supported() and win11cam.installed():
+                self.w11 = win11cam.FrameWriter()
 
     # ------------------------------------------------------------------
     def start(self) -> None:
@@ -70,10 +80,23 @@ class Bridge:
             if self.cam is not None:
                 self.cam.close()
                 self.cam = None
+            if self.w11 is not None:
+                self.w11.close()
         self.state = "stopped"
 
     # ------------------------------------------------------------------
     def _open_vcam(self, w: int, h: int) -> None:
+        if not self.use_obs:
+            return
+        try:
+            self._open_obs(w, h)
+            self.obs_error = ""
+        except Exception as e:
+            self.obs_error = str(e)
+            if self.w11 is None:
+                raise  # no camera at all to feed
+
+    def _open_obs(self, w: int, h: int) -> None:
         import pyvirtualcam
         with self._lock:
             if self.cam is not None and (self.cam.width, self.cam.height) == (w, h):
@@ -88,7 +111,10 @@ class Bridge:
         with self._lock:
             if self.cam is not None:
                 self.cam.send(frame)
-                self._last_sent = time.perf_counter()
+            if self.w11 is not None:
+                import cv2
+                self.w11.write(frame if frame.shape[:2] == (480, 640) else fit(cv2, frame, (640, 480)))
+            self._last_sent = time.perf_counter()
 
     def _keepalive(self) -> None:
         # The OBS driver shows its logo after 10 reads of the same frame
@@ -130,7 +156,7 @@ class Bridge:
                     if self.out_size and (f.shape[1], f.shape[0]) != self.out_size:
                         f = fit(cv2, f, self.out_size)
                     h, w = f.shape[:2]
-                    if self.cam is None or (self.cam.width, self.cam.height) != (w, h):
+                    if self.size != (w, h) or (self.use_obs and self.cam is None and not self.obs_error):
                         self._open_vcam(w, h)
                         self.size = (w, h)
                     self._send(f)

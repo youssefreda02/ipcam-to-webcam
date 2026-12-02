@@ -8,11 +8,15 @@ if "%PYTHON%"=="" set PYTHON=python
 if not exist "app\vcam\obs-virtualcam-module64.dll" (
   "%PYTHON%" fetch_vcam.py || exit /b 1
 )
+if not exist "app\vcam\ipcam_vcam.dll" (
+  call vcam\build.bat || exit /b 1
+)
 "%PYTHON%" -m PyInstaller --noconfirm --windowed --name IPCamWebcam ^
   --distpath dist --workpath build --specpath build ^
   --add-binary "%~dp0app\vcam\obs-virtualcam-module64.dll;vcam" ^
   --add-binary "%~dp0app\vcam\obs-virtualcam-module32.dll;vcam" ^
   --add-data "%~dp0app\vcam\placeholder.png;vcam" ^
+  --add-binary "%~dp0app\vcam\ipcam_vcam.dll;vcam" ^
   --exclude-module pygame --exclude-module av ^
   app\app.py || exit /b 1
 copy /y LICENSE dist\IPCamWebcam\ >nul

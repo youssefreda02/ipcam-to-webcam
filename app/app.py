@@ -1,8 +1,8 @@
 """IPCam to Webcam: a Wi-Fi / IP camera (RTSP) as a low-delay webcam on Windows.
 
-The picture goes into the "OBS Virtual Camera" device, so any webcam app can use it.
-OBS itself does not need to run; if OBS is not installed, the bundled driver is
-registered for the current Windows user (no admin).
+The picture goes into the Windows 11 camera "IPCam Webcam" (seen by every app like a
+USB webcam) and into "OBS Virtual Camera" (older DirectShow-only device). OBS itself
+does not need to run or be installed.
 
     IPCamWebcam.exe              open the window
     IPCamWebcam.exe --autostart  start minimized and connect (used by "Start with Windows")
@@ -26,8 +26,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from bridge import Bridge  # noqa: E402
 from discover import find_camera  # noqa: E402
+import win11cam  # noqa: E402
 
 APP = "IPCam to Webcam"
+CAM_NAME = win11cam.NAME if win11cam.supported() else "OBS Virtual Camera"
 RUN_NAME = "IPCamWebcam"
 DATA = os.path.join(os.environ.get("APPDATA", HERE), "IPCamWebcam")
 CFG = os.path.join(DATA, "config.json")
@@ -237,8 +239,10 @@ def install_vcam_machine_wide() -> str:
     for f in ("obs-virtualcam-module64.dll", "obs-virtualcam-module32.dll", "placeholder.png"):
         lines.append(f'if not exist "{dst}\\{f}" copy /y "{src}\\{f}" "{dst}\\" >nul || exit /b 2')
     lines += [f'"{sysroot}\\System32\\regsvr32.exe" /s "{dst}\\obs-virtualcam-module64.dll" || exit /b 3',
-              f'"{sysroot}\\SysWOW64\\regsvr32.exe" /s "{dst}\\obs-virtualcam-module32.dll" || exit /b 4',
-              "exit /b 0"]
+              f'"{sysroot}\\SysWOW64\\regsvr32.exe" /s "{dst}\\obs-virtualcam-module32.dll" || exit /b 4']
+    if win11cam.supported() and os.path.exists(os.path.join(src, "ipcam_vcam.dll")):
+        lines += win11cam.install_lines(src, dst, sysroot)
+    lines.append("exit /b 0")
     with open(script, "w", encoding="ascii", errors="replace") as fh:
         fh.write("\r\n".join(lines) + "\r\n")
     had_user_copy = vcam_installed() and not vcam_machine_wide()
@@ -264,7 +268,14 @@ def install_vcam_machine_wide() -> str:
     if not vcam_machine_wide():
         return restore("Windows did not keep the registration")
     remove_user_vcam()   # in case anything was written per-user anyway
+    if win11cam.supported() and not win11cam.installed():
+        return "the Windows 11 camera could not be created"
     return "ok"
+
+
+def drivers_ok() -> bool:
+    """Everything a webcam app may need is installed for the whole PC."""
+    return vcam_machine_wide() and (not win11cam.supported() or win11cam.installed())
 
 
 def set_autostart(on: bool) -> None:
@@ -366,7 +377,7 @@ class App:
                        command=self.on_autostart, bg=BG, fg=FG, selectcolor=PANEL, activebackground=BG,
                        activeforeground=FG, font=("Segoe UI", 10)).grid(
             row=10, column=0, columnspan=3, sticky="w", padx=10)
-        tk.Label(root, text='In your webcam app, pick the camera "OBS Virtual Camera".', bg=BG, fg=MUTED,
+        tk.Label(root, text=f'In your webcam app, pick the camera "{CAM_NAME}".', bg=BG, fg=MUTED,
                  font=("Segoe UI", 9)).grid(row=11, column=0, columnspan=3, sticky="w", padx=14, pady=(0, 4))
         self.preview = tk.Label(root, bg=BG)
         self.preview.grid(row=12, column=0, columnspan=3, padx=14, pady=(0, 12))
@@ -377,7 +388,7 @@ class App:
             # first run on this PC: install like OBS's installer would (one admin prompt);
             # if that is refused, fall back to this Windows user only
             root.after(600, lambda: self.install_machine_wide(first_time=True))
-        elif not vcam_machine_wide():
+        elif not drivers_ok():
             self.b_drv.grid(row=13, column=0, columnspan=3, sticky="w", padx=14, pady=(0, 12))
         if autostart:
             root.iconify()
@@ -432,8 +443,8 @@ class App:
             self.b_drv.config(state="normal")
             if r == "ok":
                 self.b_drv.grid_remove()
-                self.set_status('Camera driver installed for all apps. Restart your webcam app and pick '
-                                '"OBS Virtual Camera".', OK)
+                self.set_status(f'Camera driver installed for all apps. Restart your webcam app and pick '
+                                f'"{CAM_NAME}".', OK)
             elif first_time:
                 self.offer_vcam_install()
                 self.b_drv.grid(row=13, column=0, columnspan=3, sticky="w", padx=14, pady=(0, 12))
@@ -531,7 +542,7 @@ class App:
             if b.state == "live":
                 self.err_since = 0.0
                 self.set_status(f"LIVE  {b.fps:4.1f} fps  {b.size[0]}x{b.size[1]}  from {self.cfg['ip']}\n"
-                                f'Webcam name: "OBS Virtual Camera".', OK)
+                                f'Webcam name: "{CAM_NAME}".', OK)
             elif b.state == "error":
                 msg = b.error
                 if "could not be started" in msg or "in use" in msg:

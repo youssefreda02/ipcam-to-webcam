@@ -2,7 +2,9 @@
 
 Use a Wi-Fi / IP camera (RTSP) as a **low-delay webcam on Windows**, with about **0.2 s** of delay instead of the 1–2 s you get by routing it through OBS or VLC.
 
-The picture goes into the **"OBS Virtual Camera"** device, so any app that can see that camera can use it: video calls, head-tracking mice, OBS, and so on. OBS itself does not need to run, or even be installed, because the app brings the OBS virtual-camera driver with it.
+On Windows 11 the picture goes into **"IPCam Webcam"**, a virtual camera of the kind Windows itself creates for phones used as webcams. Every app sees it like a USB webcam, whether it uses Media Foundation or DirectShow, as a 32-bit or a 64-bit program. The picture also goes into **"OBS Virtual Camera"**, the older DirectShow-only kind, which is the one available on Windows 10. OBS itself does not need to run, or even be installed: the app brings both drivers with it.
+
+Why both: some programs list cameras through DirectShow but open them through Media Foundation, which cannot see the OBS camera. In that case, picking "OBS Virtual Camera" opens another device instead and shows a black picture. That happened with a head-tracking mouse. "IPCam Webcam" shows up in both lists, so the trap goes away.
 
 It was built to give a head-tracking mouse a wireless camera, where every 100 ms of lag is felt.
 
@@ -32,6 +34,14 @@ What made the difference:
 
 What didn't help: UDP instead of TCP, disabling FFmpeg's H.264 parser, and the camera's 1080p stream instead of its 720p one.
 
+The virtual camera itself adds very little. These are medians from writing numbered frames into it at 15 fps and reading them back like a webcam app:
+
+| Virtual camera, read through | Added delay |
+|---|---|
+| IPCam Webcam, DirectShow | 4 ms |
+| IPCam Webcam, Media Foundation (OpenCV) | 29 ms |
+| OBS Virtual Camera, DirectShow | 16 ms |
+
 ## Use it
 
 1. Download the zip from [Releases](../../releases), unzip it anywhere, and run `IPCamWebcam.exe`.
@@ -41,10 +51,10 @@ What didn't help: UDP instead of TCP, disabling FFmpeg's H.264 parser, and the c
    - **640x480 at 30 fps** is the default and the most compatible, since older webcam programs expect it. The centre of the camera picture is cropped to 4:3, which keeps faces large.
    - **Camera's own size at 60 fps** has the lowest delay (the 225 ms above), for apps that accept it.
 5. Leave the address on **auto** and press **Connect**. The app scans the local network for the camera in about a second.
-6. In your webcam app, choose **"OBS Virtual Camera"**.
+6. In your webcam app, choose **"IPCam Webcam"**. On Windows 10, choose **"OBS Virtual Camera"**.
 7. Optionally, tick **Start with Windows**. The app then starts minimized, reconnects on its own, and searches again if the camera's address changes.
 
-On the first run the app installs the camera driver for the whole PC, the same way OBS Studio's installer does. Windows asks once for admin approval. On a PC where a head mouse is the only input, someone may need to click **Yes** with a normal mouse, because the Windows admin prompt usually ignores clicks from other programs. If you say No, the driver is installed for your Windows user only. That's enough for normal programs, but **programs that run as administrator can list the camera without being able to open it** (they fail with "Unable to BindToObject"). The **Install the camera driver for all apps** button fixes that later. The driver files go to `%ProgramData%\IPCamWebcamcam`. If OBS Studio is installed, its own driver is used instead.
+On the first run the app installs both camera drivers for the whole PC, the same way OBS Studio's installer does, and creates "IPCam Webcam". Windows asks once for admin approval. If you already used an older version, press **Install the camera driver for all apps** once to add "IPCam Webcam". When the app isn't sending, "IPCam Webcam" shows a dark grey picture with a moving light band. On a PC where a head mouse is the only input, someone may need to click **Yes** with a normal mouse, because the Windows admin prompt usually ignores clicks from other programs. If you say No, the driver is installed for your Windows user only. That's enough for normal programs, but **programs that run as administrator can list the camera without being able to open it** (they fail with "Unable to BindToObject"). The **Install the camera driver for all apps** button fixes that later. The driver files go to `%ProgramData%\IPCamWebcam\vcam`. If OBS Studio is installed, its own driver is used instead.
 
 Closing the window only minimizes it. **Quit** stops it. Don't start OBS's own Virtual Camera while the app is running, because they share the same device. The password is stored encrypted for your Windows user (DPAPI) in `%APPDATA%\IPCamWebcam`.
 
@@ -53,7 +63,8 @@ Closing the window only minimizes it. **Quit** stops it. Don't start OBS's own V
 - **Windows only (64-bit).**
 - **Tested camera:** only the TP-Link Tapo C200 (hardware 5, firmware 1.5.7). The Hikvision, Dahua/Amcrest/Imou and Reolink presets use the vendors' published RTSP paths but are untested.
 - **The camera sets the floor.** The C200 is fixed at 15 fps, which ONVIF confirms and which can't be changed. A 30 fps USB webcam will still be quicker.
-- **Media Foundation apps:** the OBS driver is a DirectShow camera, so apps that only use Media Foundation won't list it.
+- **Windows 10:** "IPCam Webcam" needs Windows 11, because the virtual camera API arrived in build 22000. On Windows 10 only "OBS Virtual Camera" is available, and apps that only use Media Foundation won't list it.
+- **IPCam Webcam size:** fixed at 640x480 at 30 fps for now.
 
 ## Build from source
 
@@ -62,7 +73,9 @@ pip install -r requirements.txt pyinstaller
 build.bat
 ```
 
-`build.bat` runs `fetch_vcam.py` first, which pulls the three OBS virtual-camera files out of the official OBS Studio 33.0.3 release (about 1 MB, using HTTP range requests) and checks their SHA-256. The program is written to `dist\IPCamWebcam\`.
+`build.bat` runs `fetch_vcam.py` first, which pulls the three OBS virtual-camera files out of the official OBS Studio 33.0.3 release (about 1 MB, using HTTP range requests) and checks their SHA-256. It then builds the Windows 11 camera, `vcam\ipcam_vcam.cpp`, with [llvm-mingw](https://github.com/mstorsjo/llvm-mingw): unzip it and set `LLVM_MINGW` to its folder first. The program is written to `dist\IPCamWebcam\`.
+
+The Windows 11 camera is a Media Foundation media source. Windows' Frame Server service loads it for the camera that `MFCreateVirtualCamera` creates, and it reads frames from shared memory that the app writes (`app\win11cam.py`). Its structure follows [smourier/VCamSample](https://github.com/smourier/VCamSample) (MIT), rewritten in plain COM so that it builds with llvm-mingw.
 
 To run from source, use `python app\app.py`.
 

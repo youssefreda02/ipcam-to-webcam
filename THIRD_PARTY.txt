@@ -19,3 +19,6 @@ Python, PSF License Agreement
 
 PyInstaller bootloader, GPL-2.0-or-later with the bootloader exception
   Source: https://github.com/pyinstaller/pyinstaller
+
+Windows 11 camera (vcam/ipcam_vcam.cpp), structure based on VCamSample by Simon Mourier, MIT
+  Source: https://github.com/smourier/VCamSample
