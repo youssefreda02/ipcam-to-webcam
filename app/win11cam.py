@@ -77,7 +77,7 @@ class FrameWriter:
         now = time.monotonic()
         if now < self._next_try:
             return False
-        self._next_try = now + 0.5
+        self._next_try = now + 0.1   # the camera's memory appears when an app opens it
         h = _k32.OpenFileMappingW(0x0002 | 0x0004, False, MAP_NAME)  # FILE_MAP_WRITE | FILE_MAP_READ
         if not h:
             return False

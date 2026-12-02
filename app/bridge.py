@@ -36,6 +36,14 @@ def fit(cv2, f, size):
     return cv2.resize(f, (tw, th), interpolation=cv2.INTER_AREA)
 
 
+def zoom_crop(f, z: float):
+    """Digital zoom: the middle 1/z of the picture."""
+    h, w = f.shape[:2]
+    nw, nh = int(w / z) & ~1, int(h / z) & ~1
+    x, y = (w - nw) // 2, (h - nh) // 2
+    return f[y:y + nh, x:x + nw]
+
+
 class Bridge:
     def __init__(self, url: str, fflags: str = "nobuffer", vcam_fps: int = 30,
                  out_size: tuple[int, int] | None = None, log=print, obs: bool = True, win11: bool = True):
@@ -57,6 +65,7 @@ class Bridge:
         self._lock = threading.Lock()
         self.use_obs = obs
         self.obs_error = ""
+        self.zoom = 1.0              # can be changed while running
         self.w11 = None
         if win11:
             import win11cam
@@ -153,6 +162,12 @@ class Bridge:
                     if not ok:
                         self.error = "stream stopped, reconnecting"
                         break
+                    z = self.zoom
+                    if z > 1.01:
+                        h0, w0 = f.shape[:2]
+                        f = zoom_crop(f, z)
+                        if not self.out_size:  # keep the webcam size steady
+                            f = cv2.resize(f, (w0, h0), interpolation=cv2.INTER_LINEAR)
                     if self.out_size and (f.shape[1], f.shape[0]) != self.out_size:
                         f = fit(cv2, f, self.out_size)
                     h, w = f.shape[:2]

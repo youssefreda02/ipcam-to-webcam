@@ -50,9 +50,10 @@ The virtual camera itself adds very little. These are medians from writing numbe
 4. Pick the **Webcam picture**:
    - **640x480 at 30 fps** is the default and the most compatible, since older webcam programs expect it. The centre of the camera picture is cropped to 4:3, which keeps faces large.
    - **Camera's own size at 60 fps** has the lowest delay (the 225 ms above), for apps that accept it.
-5. Leave the address on **auto** and press **Connect**. The app scans the local network for the camera in about a second.
-6. In your webcam app, choose **"IPCam Webcam"**. On Windows 10, choose **"OBS Virtual Camera"**.
-7. Optionally, tick **Start with Windows**. The app then starts minimized, reconnects on its own, and searches again if the camera's address changes.
+5. Optionally, set **Zoom** (1x to 3x). It enlarges the middle of the picture and changes live. Use the HD (main) stream for 2x and above so the zoomed picture stays sharp. To aim, turn the camera itself; on Tapo, use pan/tilt in the Tapo app.
+6. Leave the address on **auto** and press **Connect**. The app scans the local network for the camera in about a second.
+7. In your webcam app, choose **"IPCam Webcam"**. On Windows 10, choose **"OBS Virtual Camera"**.
+8. Optionally, tick **Start with Windows**. The app then starts minimized, reconnects on its own, and searches again if the camera's address changes.
 
 On the first run the app installs both camera drivers for the whole PC, the same way OBS Studio's installer does, and creates "IPCam Webcam". Windows asks once for admin approval. If you already used an older version, press **Install the camera driver for all apps** once to add "IPCam Webcam". When the app isn't sending, "IPCam Webcam" shows a dark grey picture with a moving light band. On a PC where a head mouse is the only input, someone may need to click **Yes** with a normal mouse, because the Windows admin prompt usually ignores clicks from other programs. If you say No, the driver is installed for your Windows user only. That's enough for normal programs, but **programs that run as administrator can list the camera without being able to open it** (they fail with "Unable to BindToObject"). The **Install the camera driver for all apps** button fixes that later. The driver files go to `%ProgramData%\IPCamWebcam\vcam`. If OBS Studio is installed, its own driver is used instead.
 

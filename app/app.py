@@ -52,6 +52,16 @@ PRESETS = [
     ("Other (type the path)", ""),
 ]
 
+ZOOMS = ["1x (no zoom)", "1.25x", "1.5x", "1.75x", "2x", "2.5x", "3x"]
+
+
+def zoom_factor(label: str) -> float:
+    try:
+        return float(label.split("x")[0])
+    except ValueError:
+        return 1.0
+
+
 # What the virtual webcam offers to other apps: (label, size or None = camera's own, fps)
 OUTPUTS = [
     ("640x480 at 30 fps - most compatible", (640, 480), 30),
@@ -324,6 +334,7 @@ class App:
         self.v_preset = tk.StringVar(value=next((n for n, p in PRESETS if p == self.v_path.get()),
                                                 PRESETS[-1][0]))
         self.v_auto = tk.BooleanVar(value=bool(self.cfg.get("autostart")))
+        self.v_zoom = tk.StringVar(value=self.cfg.get("zoom") if self.cfg.get("zoom") in ZOOMS else ZOOMS[0])
         self.v_out = tk.StringVar(value=self.cfg.get("output") if self.cfg.get("output") in
                                   [o[0] for o in OUTPUTS] else OUTPUTS[0][0])
 
@@ -354,9 +365,16 @@ class App:
                            state="readonly", width=34, font=("Segoe UI", 10))
         cbo.grid(row=7, column=1, columnspan=2, sticky="w", **pad)
         cbo.bind("<<ComboboxSelected>>", self.on_output)
+        tk.Label(root, text="Zoom", **lab).grid(row=8, column=0, sticky="w", **pad)
+        cbz = ttk.Combobox(root, textvariable=self.v_zoom, values=ZOOMS, state="readonly", width=12,
+                           font=("Segoe UI", 10))
+        cbz.grid(row=8, column=1, sticky="w", **pad)
+        cbz.bind("<<ComboboxSelected>>", self.on_zoom)
+        tk.Label(root, text="sharper with HD stream", bg=BG, fg=MUTED, font=("Segoe UI", 9)).grid(
+            row=8, column=2, sticky="w")
 
         btns = tk.Frame(root, bg=BG)
-        btns.grid(row=8, column=0, columnspan=3, sticky="w", padx=14, pady=(10, 4))
+        btns.grid(row=9, column=0, columnspan=3, sticky="w", padx=14, pady=(10, 4))
         self.b_conn = tk.Button(btns, text="Connect", command=self.toggle_connect, bg=ACCENT, fg="#1c1712",
                                 activebackground="#f09a55", relief="flat", font=("Segoe UI", 12, "bold"),
                                 width=12)
@@ -372,15 +390,15 @@ class App:
 
         self.status = tk.Label(root, text="", bg=BG, fg=MUTED, font=("Segoe UI", 10), justify="left",
                                wraplength=460, anchor="w")
-        self.status.grid(row=9, column=0, columnspan=3, sticky="w", padx=14, pady=(6, 2))
+        self.status.grid(row=10, column=0, columnspan=3, sticky="w", padx=14, pady=(6, 2))
         tk.Checkbutton(root, text="Start with Windows and connect by itself", variable=self.v_auto,
                        command=self.on_autostart, bg=BG, fg=FG, selectcolor=PANEL, activebackground=BG,
                        activeforeground=FG, font=("Segoe UI", 10)).grid(
-            row=10, column=0, columnspan=3, sticky="w", padx=10)
+            row=11, column=0, columnspan=3, sticky="w", padx=10)
         tk.Label(root, text=f'In your webcam app, pick the camera "{CAM_NAME}".', bg=BG, fg=MUTED,
-                 font=("Segoe UI", 9)).grid(row=11, column=0, columnspan=3, sticky="w", padx=14, pady=(0, 4))
+                 font=("Segoe UI", 9)).grid(row=12, column=0, columnspan=3, sticky="w", padx=14, pady=(0, 4))
         self.preview = tk.Label(root, bg=BG)
-        self.preview.grid(row=12, column=0, columnspan=3, padx=14, pady=(0, 12))
+        self.preview.grid(row=13, column=0, columnspan=3, padx=14, pady=(0, 12))
 
         self.set_status("Enter the camera's RTSP user name and password (on Tapo: the Camera "
                         "Account in the Tapo app), then Connect.", MUTED)
@@ -389,7 +407,7 @@ class App:
             # if that is refused, fall back to this Windows user only
             root.after(600, lambda: self.install_machine_wide(first_time=True))
         elif not drivers_ok():
-            self.b_drv.grid(row=13, column=0, columnspan=3, sticky="w", padx=14, pady=(0, 12))
+            self.b_drv.grid(row=14, column=0, columnspan=3, sticky="w", padx=14, pady=(0, 12))
         if autostart:
             root.iconify()
         if (autostart or self.cfg.get("autostart") or "--connect" in sys.argv) and self.cfg["user"]:
@@ -406,6 +424,12 @@ class App:
         path = dict(PRESETS)[self.v_preset.get()]
         if path:
             self.v_path.set(path)
+
+    def on_zoom(self, _event=None) -> None:
+        self.cfg["zoom"] = self.v_zoom.get()
+        save_cfg(self.cfg)
+        if self.bridge:
+            self.bridge.zoom = zoom_factor(self.v_zoom.get())   # applies to the next frame
 
     def on_output(self, _event=None) -> None:
         self.cfg["output"] = self.v_out.get()
@@ -447,7 +471,7 @@ class App:
                                 f'"{CAM_NAME}".', OK)
             elif first_time:
                 self.offer_vcam_install()
-                self.b_drv.grid(row=13, column=0, columnspan=3, sticky="w", padx=14, pady=(0, 12))
+                self.b_drv.grid(row=14, column=0, columnspan=3, sticky="w", padx=14, pady=(0, 12))
             else:
                 self.set_status(f"Driver install did not finish: {r}.", BAD)
         threading.Thread(target=work, daemon=True).start()
@@ -503,6 +527,7 @@ class App:
                 self.bridge.stop()
             _, size, fps = next((o for o in OUTPUTS if o[0] == self.cfg.get("output")), OUTPUTS[0])
             self.bridge = Bridge(url, fflags="nobuffer", vcam_fps=fps, out_size=size, log=log)
+            self.bridge.zoom = zoom_factor(self.cfg.get("zoom", ZOOMS[0]))
             self.bridge.start()
             self.err_since = 0.0
             log(f"connecting to {ip} /{self.cfg['path']}")
