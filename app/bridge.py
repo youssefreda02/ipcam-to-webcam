@@ -1,10 +1,14 @@
-"""A camera (USB webcam or Wi-Fi/RTSP camera) -> the virtual webcams, with zoom and
-position, and as little delay as possible.
+"""One camera worker: a USB webcam or a Wi-Fi/RTSP camera -> the virtual webcams,
+with zoom and position, and as little delay as possible.
 
-Every frame goes to "IPCam Webcam" (Windows 11 virtual camera, seen by every app
-like a USB webcam) and to "OBS Virtual Camera" (older DirectShow-only camera).
-A bridge can also run with its output off: it then only checks that the camera
-really delivers a picture, while another bridge keeps feeding the webcams.
+A worker opens its camera, tries its modes and retries for ever with a pause. It
+reports only how its picture is doing (switcher.Seen: the time of its last good
+frame, and since when good frames have come without a gap). It feeds the webcams
+only while its output is on; the window turns the output on for the one camera
+that switcher.decide() picks.
+
+Frames go to "IPCam Webcam" (Windows 11 virtual camera, seen by every app like a
+USB webcam) and to "OBS Virtual Camera" (older DirectShow-only camera).
 
 What keeps it fast (each one measured with tools/latency_test.py):
   * RTSP: one decoder thread (OpenCV's default holds ~1 frame per thread), fflags
@@ -21,14 +25,19 @@ import os
 import threading
 import time
 
+import switcher as sw
+
 FFMPEG_OPTS = ("rtsp_transport;tcp|fflags;{fflags}|max_delay;0|reorder_queue_size;0"
                "|probesize;32768|analyzeduration;0")
 
 ZOOM_MAX = 4.0
-CONFIRM_FRAMES = 10      # real (not black) frames before a camera counts as working
 BLACK_SECS = 1.0         # black for this long = "the picture is black"
 FIRST_FRAME_SECS = 4.0   # how long a newly opened mode may take for its first frame
 PROBE_SECS = 1.2         # then how long its frame rate is measured
+RETRY_SECS = 2.0         # pause before trying the camera again
+PROBLEMS = {"unplugged": "camera not connected", "busy": "no picture in any mode (in use by another app?)",
+            "blocked": "blocked by Windows camera privacy settings", "nopicture": "camera stopped sending pictures",
+            "notfound": "Wi-Fi camera not found", "noanswer": "Wi-Fi camera did not answer"}
 
 
 def fit(cv2, f, size):
@@ -82,18 +91,53 @@ def fourcc_int(s: str) -> int:
     return sum(ord(c) << (8 * i) for i, c in enumerate(s[:4].ljust(4)))
 
 
+def fourcc_str(v) -> str:
+    try:
+        v = int(v) & 0xFFFFFFFF
+    except (TypeError, ValueError):
+        return "?"
+    s = bytes((v >> k) & 0xFF for k in (0, 8, 16, 24)).decode("ascii", "replace")
+    return s if v and s.isprintable() and s.strip() else "RGB"
+
+
 def mode_label(m) -> str:
     return "camera default" if m is None else f"{m[0]}x{m[1]} {m[3]}"
 
 
+def reason_of(e: BaseException) -> str:
+    """A short fixed reason plus the numeric code, never the raw error text (it can
+    hold paths or addresses)."""
+    code = getattr(e, "winerror", None) or getattr(e, "errno", None) or getattr(e, "code", None) or 0
+    if not isinstance(code, int):
+        code = 0
+    name = type(e).__name__
+    if name == "error":                        # cv2.error
+        kind = "opencv"
+    elif isinstance(e, MemoryError):
+        kind = "out-of-memory"
+    elif isinstance(e, OSError):
+        kind = "system"
+    elif "virtual" in str(e).lower() or isinstance(e, RuntimeError):
+        kind = "virtual-camera"
+    else:
+        kind = "other"
+    return f"{kind} (code {code})"
+
+
 class Bridge:
-    """source: an rtsp:// URL (str) or a USB camera {"name": ..., "path": ...}."""
+    """source: an rtsp:// URL (str), a USB camera {"source": "usb", "usb_name", "usb_path"}
+    (or {"name", "path"}), or {"source": "wifi"} with resolve() -> (url or None, message)."""
 
     def __init__(self, source, fflags: str = "nobuffer", vcam_fps: int = 30,
                  out_size: tuple[int, int] | None = None, log=print, obs: bool = True, win11: bool = True,
-                 output: bool = True):
-        self.usb = source if isinstance(source, dict) else None
-        self.url = None if self.usb else source
+                 output: bool = True, worked: bool = False, resolve=None):
+        if isinstance(source, dict) and source.get("source") != "wifi":
+            self.usb = {"name": source.get("usb_name", source.get("name", "")),
+                        "path": source.get("usb_path", source.get("path", ""))}
+        else:
+            self.usb = None
+        self.url = source if isinstance(source, str) else None
+        self.resolve = resolve
         self.fflags = fflags
         self.vcam_fps = vcam_fps
         self.out_size = out_size
@@ -102,19 +146,22 @@ class Bridge:
         self.thread: threading.Thread | None = None
         self.cam = None              # pyvirtualcam.Camera
         self.state = "stopped"       # stopped / connecting / live / error
-        self.error = ""
-        self.problem = ""            # USB: unplugged / busy / blocked / nopicture
+        self.error = ""              # short fixed text for the window
+        self.problem = ""            # unplugged / busy / blocked / nopicture / notfound / noanswer
         self.fps = 0.0
         self.probe_fps = 0.0         # frame rate measured when the mode was accepted
         self.frames = 0
         self.size = (0, 0)           # what the webcams get
-        self.src_size = (0, 0)       # what the camera sends
-        self.mode = None             # USB: (w, h, fps, fourcc) in use
+        self.src_size = (0, 0)       # what the camera sends (from real frames)
+        self.mode = None             # USB: (w, h, fps, fourcc) asked for
+        self.got = None              # USB: (w, h, fourcc) read back from the first real frame
         self.dead: set = set()       # USB modes that opened but gave no picture
-        self.history: list[str] = [] # attempts and errors, for the report
-        self.output = output         # False: only test the camera, feed no webcam
-        self.good_frames = 0         # real frames so far
-        self.confirmed = False       # the camera really delivers a picture
+        self.history: list[str] = [] # attempts and problems, fixed texts only (for the report)
+        self.output = output         # feed the webcams? (only the camera that is shown)
+        self.worked = worked         # has shown a real picture for STEADY seconds (now or before)
+        self.last_good = 0.0         # perf_counter time of the last good frame
+        self.good_since = 0.0        # start of the current run of good frames (no gap over GAP)
+        self._real_since = self._real_last = 0.0
         self.black = False           # the picture has been black for BLACK_SECS
         self._black_since = 0.0
         self.last_frame_t = 0.0
@@ -138,6 +185,9 @@ class Bridge:
         del self.history[:-60]
         self.log(msg)
 
+    def seen(self) -> Seen:
+        return sw.Seen(self.last_good, self.good_since)
+
     # ------------------------------------------------------------------
     def start(self) -> None:
         if self.thread and self.thread.is_alive():
@@ -160,7 +210,9 @@ class Bridge:
         self.state = "stopped"
 
     def set_output(self, on: bool) -> None:
-        """Start (or stop) feeding the webcams; used when a tested camera takes over."""
+        """Start (or stop) feeding the webcams."""
+        if on == self.output:
+            return
         self.output = on
         if on:
             self.obs_error = ""    # try the OBS camera again
@@ -178,7 +230,7 @@ class Bridge:
             self._open_obs(w, h)
             self.obs_error = ""
         except Exception as e:
-            self.obs_error = str(e)
+            self.obs_error = reason_of(e)
             if self.w11 is None:
                 raise  # no camera at all to feed
 
@@ -230,19 +282,30 @@ class Bridge:
         return f
 
     def _judge(self, f) -> None:
-        """Keep count of real frames; a long run of black frames is reported."""
+        """A good frame is a real (not black) one, or any frame from a camera that has
+        worked before (a dark room at night). A camera has worked once its real frames
+        have come without a gap over GAP for STEADY seconds."""
         now = time.perf_counter()
         self.last_frame_t = now
-        if is_black(f):
+        blk = is_black(f)
+        if blk:
             self._black_since = self._black_since or now
             self.black = now - self._black_since >= BLACK_SECS
+            self._real_since = 0.0
         else:
-            self._black_since = 0.0
-            self.black = False
-            self.good_frames += 1
-            if not self.confirmed and self.good_frames >= CONFIRM_FRAMES:
-                self.confirmed = True
+            self._black_since, self.black = 0.0, False
+            if not self._real_since or now - self._real_last > sw.GAP:
+                self._real_since = now
+            self._real_last = now
+            if not self.worked and now - self._real_since >= sw.STEADY:
+                self.worked = True
                 self.note("picture confirmed")
+        if not blk or self.worked:
+            if not self.good_since or now - self.last_good > sw.GAP:
+                self.good_since = now
+            self.last_good = now
+        else:
+            self.good_since = 0.0
 
     def _pump(self, cv2, cap, max_fails: int) -> str:
         """Read frames until stopped or the camera stops sending; returns why it ended."""
@@ -280,41 +343,54 @@ class Bridge:
         else:
             self._run_rtsp()
 
+    def _fail(self, problem: str, msg: str, detail: str = "") -> None:
+        """msg is for the window; the report history gets only a fixed text per
+        problem (and a fixed reason code), never addresses or raw error text."""
+        if self.problem != problem or self.state != "error":
+            self.note(f"{problem}: {PROBLEMS.get(problem, problem)}" + (f" [{detail}]" if detail else ""))
+        self.state, self.problem, self.error = "error", problem, msg
+
+    # ------------------------------------------------------------------ Wi-Fi / RTSP
     def _run_rtsp(self) -> None:
         os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = FFMPEG_OPTS.format(fflags=self.fflags)
         import cv2
         backoff = 0.5
         while not self.stop_evt.is_set():
-            self.state, self.error = "connecting", ""
-            cap = cv2.VideoCapture(self.url, cv2.CAP_FFMPEG,
+            if self.state != "error":
+                self.state = "connecting"
+            url = self.url
+            if self.resolve is not None:            # find the camera on the network (again)
+                try:
+                    url, msg = self.resolve()
+                except Exception as e:
+                    url, msg = None, reason_of(e)
+                if not url:
+                    self._fail("notfound", msg or "camera not found")
+                    self.stop_evt.wait(min(backoff, 5))
+                    backoff = min(backoff * 2, 5)
+                    continue
+            cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG,
                                    [cv2.CAP_PROP_N_THREADS, 1,
                                     cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 6000,
                                     cv2.CAP_PROP_READ_TIMEOUT_MSEC, 4000])
             if not cap.isOpened():
-                self.state, self.error = "error", "camera did not answer (address, user or password?)"
                 cap.release()
-                self.stop_evt.wait(backoff)
+                self._fail("noanswer", "camera did not answer (address, user or password?)")
+                self.stop_evt.wait(min(backoff, 5))
                 backoff = min(backoff * 2, 5)
                 continue
             backoff = 0.5
             try:
-                if self._pump(cv2, cap, 1) != "stopped":
-                    self.error = "stream stopped, reconnecting"
+                why = self._pump(cv2, cap, 1)
             except Exception as e:  # virtual camera missing etc.
-                self.state, self.error = "error", str(e)
-                self.log(f"error: {e}")
-                self.stop_evt.wait(2)
+                why = reason_of(e)
             finally:
                 cap.release()
-            if not self.stop_evt.is_set() and self.state != "error":
-                self.state = "connecting"
+            if not self.stop_evt.is_set():
+                self._fail("nopicture", "stream stopped, reconnecting", why)
+                self.stop_evt.wait(0.5)
 
     # ------------------------------------------------------------------ USB
-    def _fail(self, problem: str, msg: str) -> None:
-        if self.problem != problem or self.state != "error":
-            self.note(f"{problem}: {msg}")
-        self.state, self.problem, self.error = "error", problem, msg
-
     @staticmethod
     def mode_list(modes) -> list:
         """Modes to try, best first: the sharpest at 30 fps, the same size in another
@@ -343,7 +419,8 @@ class Bridge:
         """Open in mode m (None = camera default). First the way that also asks for
         30 fps: OpenCV's DirectShow backend keeps the frame rate and size only when the
         frame rate is set first and the format last. If the camera ends up in another
-        mode, open again with size and format given at open time."""
+        mode, open again with size and format given at open time. Either way the real
+        size and format are read back from the first real frame (see _probe)."""
         if m is None:
             cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
             if cap.isOpened():
@@ -372,10 +449,11 @@ class Bridge:
         cap.release()
         return None, ""
 
-    def _probe(self, cap):
-        """Opening is not success: read real frames. Returns (frames, fps, all black, size)."""
+    def _probe(self, cv2, cap):
+        """Opening is not success: read real frames. Returns (frames, fps, all black,
+        (width, height, format)) with size and format read back from the real frames."""
         t_end = time.perf_counter() + FIRST_FRAME_SECS
-        n, black, first, size = 0, 0, 0.0, (0, 0)
+        n, black, first, got = 0, 0, 0.0, None
         while not self.stop_evt.is_set():
             now = time.perf_counter()
             if (n == 0 and now > t_end) or (n and (now - first > PROBE_SECS or n >= 40)):
@@ -385,11 +463,11 @@ class Bridge:
                 continue
             if n == 0:
                 first = time.perf_counter()
+                got = (f.shape[1], f.shape[0], fourcc_str(cap.get(cv2.CAP_PROP_FOURCC)))
             n += 1
             black += is_black(f)
-            size = (f.shape[1], f.shape[0])
         fps = (n - 1) / (time.perf_counter() - first) if n > 2 and first else 0.0
-        return n, fps, n > 0 and black == n, size
+        return n, fps, n > 0 and black == n, got
 
     def _open_usb(self, cv2, index: int, modes):
         tries = self.mode_list(modes)
@@ -400,33 +478,37 @@ class Bridge:
         dark, have_dark = None, False
         for m in fresh:
             if self.stop_evt.is_set():
-                return None, None
+                return None, None, None
             cap, how = self._open_mode(cv2, index, m)
             if cap is None:
                 self.note(f"could not open {mode_label(m)}")
                 self.dead.add(m)
                 continue
-            n, fps, black, size = self._probe(cap)
+            n, fps, black, got = self._probe(cv2, cap)
             if n < 3:
                 cap.release()
                 self.note(f"{mode_label(m)} opened ({how}) but sent {n} frames: next mode")
                 self.dead.add(m)
                 continue
-            self.note(f"{mode_label(m)} ({how}): camera gives {size[0]}x{size[1]} at {fps:.0f} fps"
+            self.note(f"asked {mode_label(m)} ({how}); camera gives {got[0]}x{got[1]} {got[2]} at {fps:.0f} fps"
                       + (", black picture" if black else ""))
-            if black:              # maybe only this mode; look for one with a real picture
+            if black and not self.worked:   # maybe only this mode; look for one with a real picture
                 cap.release()
                 if not have_dark:
                     dark, have_dark = m, True
                 continue
             self.probe_fps = fps
-            return cap, m
+            return cap, m, got
         if have_dark:              # every mode is black: a covered lens or a dark room; use the best
             cap, how = self._open_mode(cv2, index, dark)
             if cap is not None:
-                self.note(f"every mode is black; using {mode_label(dark)} (lens covered, or a dark room?)")
-                return cap, dark
-        return None, None
+                n, fps, black, got = self._probe(cv2, cap)
+                if n >= 3:
+                    self.note(f"every mode is black; using {mode_label(dark)} (lens covered, or a dark room?)")
+                    self.probe_fps = fps
+                    return cap, dark, got
+                cap.release()
+        return None, None, None
 
     def _run_usb(self) -> None:
         import cv2
@@ -439,12 +521,16 @@ class Bridge:
             cam = camera_list.find(cams, path, name)
             if cam is None:
                 self._fail("unplugged", f'"{name}" is not connected')
-                self.stop_evt.wait(2)
+                self.stop_evt.wait(RETRY_SECS)
                 continue
             if cam["modes"] and cam["modes"] != getattr(self, "_logged_modes", None):
                 self._logged_modes = cam["modes"]
                 self.note("modes: " + ", ".join(f"{w}x{h}@{f:g} {c}" for w, h, f, c in cam["modes"][:24]))
-            cap, m = self._open_usb(cv2, cam["index"], cam["modes"])
+            try:
+                cap, m, got = self._open_usb(cv2, cam["index"], cam["modes"])
+            except Exception as e:
+                cap, m, got = None, None, None
+                self.note(f"opening failed: {reason_of(e)}")
             if cap is None:
                 if self.stop_evt.is_set():
                     break
@@ -453,14 +539,13 @@ class Bridge:
                     self._fail("blocked", blocked)
                 else:
                     self._fail("busy", f'"{name}" gave no picture in any mode (in use by another app?)')
-                self.stop_evt.wait(2)
+                self.stop_evt.wait(RETRY_SECS)
                 continue
-            self.mode = m
+            self.mode, self.got = m, got
             try:
                 why = self._pump(cv2, cap, 3)     # 3 failed reads (DirectShow waits ~1 s each)
             except Exception as e:
-                why = f"error: {e}"
-                self.log(why)
+                why = reason_of(e)
             finally:
                 cap.release()
             if self.stop_evt.is_set():
@@ -470,7 +555,7 @@ class Bridge:
             elif camera_list.privacy_block():
                 self._fail("blocked", camera_list.privacy_block())
             else:
-                self._fail("nopicture", f'"{name}" stopped sending pictures ({why})')
+                self._fail("nopicture", f'"{name}" stopped sending pictures', why)
             self.stop_evt.wait(1)
 
 

@@ -1,4 +1,4 @@
-"""Tests for the USB-camera path. No camera is opened: fake cameras and fake engines.
+"""The window and the camera worker, with fake cameras (no camera is opened).
 
     python -m unittest discover -s tests -v
 """
@@ -24,6 +24,7 @@ import tkinter as tk  # noqa: E402
 import app as A  # noqa: E402
 import bridge  # noqa: E402
 import camera_list  # noqa: E402
+import switcher  # noqa: E402
 
 PATH_A = r"\\?\usb#vid_1111&pid_0001&mi_00#6&aaaa&0&0001#{65e8773d}\global"
 PATH_B = r"\\?\usb#vid_1111&pid_0001&mi_00#6&bbbb&0&0002#{65e8773d}\global"
@@ -32,29 +33,36 @@ SPEC_A = {"source": "usb", "usb_name": "Cam A", "usb_path": PATH_A}
 REAL_VIDEOCAPTURE = cv2.VideoCapture
 REAL_LIST = camera_list.list_cameras
 REAL_PRIVACY = camera_list.privacy_block
+FAST = dict(GAP=0.3, STEADY=0.6, RECENT=0.6, OTHER_STOP=2.0, OTHER_RESTART=1.0)
 KEEP: list = []
 
 
-# ---------------------------------------------------------------- fake engine (for the window tests)
+# ---------------------------------------------------------------- fake worker (for the window tests)
 class FakeBridge:
-    behaviour: dict = {}       # "Cam A" / "wifi" -> good / busy / black / unplugged
+    """Follows the worker's contract: good frames (real ones, or dark ones once it has
+    worked) update last_good / good_since; it never gives up."""
+    behaviour: dict = {}       # "Cam A" / "wifi" -> good / black / busy / unplugged / notfound
     made: list = []
     stop_delay = 0.0
 
-    def __init__(self, source, output=True, out_size=None, **kw):
-        self.usb = source if isinstance(source, dict) else None
-        self.url = None if self.usb else source
+    def __init__(self, source, output=False, out_size=None, worked=False, resolve=None, **kw):
+        self.usb = {"name": source.get("usb_name", source.get("name")), "path": source.get("usb_path", "")} \
+            if isinstance(source, dict) and source.get("source") != "wifi" else None
         self.key = self.usb["name"] if self.usb else "wifi"
-        self.output, self.out_size = output, out_size
+        self.output, self.out_size, self.worked = output, out_size, worked
         self.state, self.problem, self.error = "connecting", "", ""
-        self.black = self.confirmed = False
+        self.black = False
         self.fps = self.probe_fps = self.proc_ms = 0.0
-        self.frames, self.size, self.src_size, self.mode = 0, (0, 0), (0, 0), None
+        self.frames, self.size, self.src_size, self.mode, self.got = 0, (0, 0), (0, 0), None, None
         self.history, self._last, self.last_frame_t = [], None, 0.0
+        self.last_good = self.good_since = self._real_since = self._real_last = 0.0
         self.obs_error, self.cam, self.w11 = "", None, None
         self.zoom, self.cx, self.cy = 1.0, 0.5, 0.5
         self.started = self.stopped = False
         FakeBridge.made.append(self)
+
+    def seen(self):
+        return switcher.Seen(self.last_good, self.good_since)
 
     def start(self):
         self.started = True
@@ -64,14 +72,24 @@ class FakeBridge:
         time.sleep(0.05)
         while not self.stopped:
             kind = FakeBridge.behaviour.get(self.key, "good")
+            now = time.perf_counter()
             if kind in ("good", "black"):
                 self.state, self.problem = "live", ""
-                self.last_frame_t = time.perf_counter()
-                self.frames += 1
-                self.src_size, self.size, self.fps = (1280, 720), self.out_size or (1280, 720), 30.0
-                self.black = kind == "black"
-                self.confirmed = self.confirmed or kind == "good"
+                self.last_frame_t, self.frames = now, self.frames + 1
+                self.fps = getattr(self, "fixed_fps", 30.0)
+                self.src_size, self.size = (1280, 720), self.out_size or (1280, 720)
                 self._last = np.full((480, 640, 3), 120, np.uint8)
+                self.black = kind == "black"
+                if kind == "good":
+                    if not self._real_since or now - self._real_last > switcher.GAP:
+                        self._real_since = now
+                    self._real_last = now
+                    if now - self._real_since >= switcher.STEADY:
+                        self.worked = True
+                if kind == "good" or self.worked:
+                    if not self.good_since or now - self.last_good > switcher.GAP:
+                        self.good_since = now
+                    self.last_good = now
             else:
                 self.state, self.problem, self.error = "error", kind, kind
             time.sleep(0.03)
@@ -82,21 +100,6 @@ class FakeBridge:
 
     def set_output(self, on):
         self.output = on
-
-
-def choose(a, spec: dict) -> None:
-    """Pick a camera the way the window's buttons do (older versions had other names)."""
-    if hasattr(a, "choose"):
-        a.choose(spec)
-    elif spec["source"] == "wifi":
-        a.pick_wifi()
-    else:
-        a.pick_usb({"index": 0, "name": spec["usb_name"], "path": spec["usb_path"], "virtual": False, "modes": []})
-
-
-def engine_kwargs(output: bool) -> dict:
-    import inspect
-    return {"output": output} if "output" in inspect.signature(bridge.Bridge).parameters else {}
 
 
 def write_cfg(cfg: dict) -> None:
@@ -116,20 +119,26 @@ def disk_cfg() -> dict:
         return json.load(f)
 
 
+WIFI_CFG = {"user": "u", "path": "stream2"}
+CHOSEN_WIFI = dict(WIFI_CFG, chosen={"source": "wifi", "worked": True})
+USB_THEN_WIFI = dict(WIFI_CFG, chosen=dict(SPEC_A, worked=True), other={"source": "wifi", "worked": True})
+
+
 class WindowTest(unittest.TestCase):
     cams = [CAM_A]
 
     def setUp(self):
         clear_data()
         FakeBridge.behaviour, FakeBridge.made, FakeBridge.stop_delay = {}, [], 0.0
-        self.saved = {k: getattr(A, k, None) for k in ("Bridge", "vcam_installed", "drivers_ok", "set_autostart",
-                                                        "find_camera", "TRIAL_SECS", "FALLBACK_AFTER",
-                                                        "FALLBACK_RETRY")}
+        self.saved = {k: getattr(A, k) for k in ("Bridge", "vcam_installed", "drivers_ok", "set_autostart",
+                                                  "find_camera")}
+        self.saved_sw = {k: getattr(switcher, k) for k in FAST}
         A.Bridge = FakeBridge
         A.vcam_installed = A.drivers_ok = lambda: True
         A.set_autostart = lambda on: None
         A.find_camera = lambda user, pw, hint, path, log: ("10.0.0.5", "ok")
-        A.TRIAL_SECS, A.FALLBACK_AFTER, A.FALLBACK_RETRY = 1.0, 1.0, 30
+        for k, v in FAST.items():
+            setattr(switcher, k, v)
         camera_list.list_cameras = lambda modes_for=None: [dict(c) for c in self.cams]
         self.root = None
 
@@ -141,8 +150,9 @@ class WindowTest(unittest.TestCase):
             except tk.TclError:
                 pass
         for k, v in self.saved.items():
-            if v is not None:
-                setattr(A, k, v)
+            setattr(A, k, v)
+        for k, v in self.saved_sw.items():
+            setattr(switcher, k, v)
         camera_list.list_cameras = REAL_LIST
 
     def alive(self) -> bool:
@@ -170,145 +180,187 @@ class WindowTest(unittest.TestCase):
             time.sleep(0.02)
         return bool(until and until())
 
+    def shown(self):
+        b = self.app.bridge
+        return b.key if b is not None else None
 
-class TestKeepThePicture(WindowTest):
-    """Point 1: a working picture is never given up for a camera that has not shown one."""
 
-    def wifi_live(self):
-        write_cfg({"source": "wifi", "user": "u", "path": "stream2"})
+class TestSwitching(WindowTest):
+    """One rule decides; nothing is given up for good."""
+
+    def wifi_shown(self):
+        write_cfg(CHOSEN_WIFI)
         a = self.start()
-        self.assertTrue(self.pump(5, lambda: a.bridge is not None and a.bridge.state == "live"))
+        self.assertTrue(self.pump(5, lambda: self.shown() == "wifi"))
         return a, a.bridge
 
-    def test_busy_usb_camera_keeps_wifi_feed_and_setting(self):
+    def test_busy_usb_camera_never_takes_the_working_wifi_picture(self):
         FakeBridge.behaviour = {"wifi": "good", "Cam A": "busy"}
-        a, wifi = self.wifi_live()
-        choose(a, SPEC_A)
-        self.pump(0.5)
-        self.assertIs(a.bridge, wifi, "the working Wi-Fi feed must stay while the USB camera is tested")
+        a, wifi = self.wifi_shown()
+        a.choose(SPEC_A)
+        self.pump(2.5)
+        self.assertIs(a.bridge, wifi)
         self.assertTrue(wifi.output and not wifi.stopped)
-        self.assertEqual(disk_cfg().get("source"), "wifi")
-        self.assertTrue(self.pump(4, lambda: a.trial is None and a.trial_spec is None))
-        self.assertIs(a.bridge, wifi)
-        self.assertFalse(wifi.stopped)
-        self.assertEqual(disk_cfg().get("source"), "wifi", "a camera that never worked must not be saved")
-        self.assertIn("Could not switch", a.status.cget("text"))
-        self.assertIn("Still using", a.status.cget("text"))
-
-    def test_after_failed_switch_a_restart_uses_the_working_camera(self):
-        FakeBridge.behaviour = {"wifi": "good", "Cam A": "busy"}
-        a, wifi = self.wifi_live()
-        choose(a, SPEC_A)
-        self.pump(4, lambda: getattr(a, "trial_spec", None) is None)
-        a.quit()
-        self.pump(5, lambda: not self.alive())
-        a = self.start()
-        self.assertTrue(self.pump(5, lambda: a.bridge is not None and a.bridge.state == "live"))
-        self.assertEqual(getattr(a, "active_spec", None) or {"source": a.cfg.get("source")}, {"source": "wifi"})
-
-    def test_working_usb_camera_takes_over_and_wifi_becomes_fallback(self):
-        FakeBridge.behaviour = {"wifi": "good", "Cam A": "good"}
-        a, wifi = self.wifi_live()
-        choose(a, SPEC_A)
-        self.assertTrue(self.pump(4, lambda: a.bridge is not wifi and a.bridge is not None))
-        self.assertEqual(a.bridge.key, "Cam A")
-        self.assertTrue(a.bridge.output)
-        self.assertTrue(self.pump(2, lambda: wifi.stopped))
         saved = disk_cfg()
-        self.assertEqual((saved["source"], saved["usb_path"]), ("usb", PATH_A))
-        self.assertEqual(saved["fallback"], {"source": "wifi"})
+        self.assertEqual(saved["chosen"]["usb_path"], PATH_A, "his last button is saved")
+        self.assertEqual(saved["other"]["source"], "wifi", "the working camera is saved as other")
+        self.assertIn("Showing the Wi-Fi camera for now", a.status.cget("text"))
+        self.assertIn("another program may be using it", a.status.cget("text"))
 
-    def test_after_restart_dead_saved_camera_falls_back_and_comes_back(self):
-        write_cfg({"source": "usb", "usb_name": "Cam A", "usb_path": PATH_A, "user": "u",
-                   "fallback": {"source": "wifi"}})
+    def test_working_usb_camera_takes_over_once_steady_and_wifi_rests_later(self):
+        FakeBridge.behaviour = {"wifi": "good", "Cam A": "good"}
+        a, wifi = self.wifi_shown()
+        a.choose(SPEC_A)
+        self.assertTrue(self.pump(3, lambda: self.shown() == "Cam A"))
+        self.assertFalse(wifi.output)
+        self.assertFalse(wifi.stopped, "other keeps running until chosen has been steady for OTHER_STOP")
+        self.assertTrue(self.pump(5, lambda: wifi.stopped), "then the other worker may rest")
+        self.assertTrue(disk_cfg()["chosen"]["worked"])
+
+    def test_new_camera_works_briefly_then_dies(self):
+        FakeBridge.behaviour = {"wifi": "good", "Cam A": "good"}
+        a, wifi = self.wifi_shown()
+        a.choose(SPEC_A)
+        self.assertTrue(self.pump(3, lambda: self.shown() == "Cam A"))
+        FakeBridge.behaviour["Cam A"] = "busy"
+        self.assertTrue(self.pump(3, lambda: self.shown() == "wifi"), "back to the camera that works")
+        FakeBridge.behaviour["Cam A"] = "good"
+        self.assertTrue(self.pump(3, lambda: self.shown() == "Cam A"), "and the chosen one returns by itself")
+
+    def test_wifi_stall_while_new_camera_is_tried_keeps_the_wifi_picture(self):
+        FakeBridge.behaviour = {"wifi": "good", "Cam A": "busy"}
+        a, wifi = self.wifi_shown()
+        a.choose(SPEC_A)
+        FakeBridge.behaviour["wifi"] = "notfound"
+        self.pump(3)
+        self.assertIs(a.bridge, wifi, "a stalled picture is kept; an unproven camera is never shown")
+        self.assertFalse(wifi.stopped)
+        FakeBridge.behaviour["wifi"] = "good"
+        self.pump(1)
+        self.assertIs(a.bridge, wifi)
+
+    def test_pc_restart_with_chosen_missing_shows_other_then_chosen(self):
+        write_cfg(USB_THEN_WIFI)
+        FakeBridge.behaviour = {"wifi": "good", "Cam A": "unplugged"}
+        a = self.start()
+        self.assertTrue(self.pump(4, lambda: self.shown() == "wifi"))
+        self.assertIn("is not plugged in", a.status.cget("text"))
+        FakeBridge.behaviour["Cam A"] = "good"
+        self.assertTrue(self.pump(4, lambda: self.shown() == "Cam A"))
+
+    def test_chosen_dies_after_a_long_time_other_starts_again(self):
+        write_cfg(USB_THEN_WIFI)
+        FakeBridge.behaviour = {"wifi": "good", "Cam A": "good"}
+        a = self.start()
+        self.assertTrue(self.pump(3, lambda: self.shown() == "Cam A"))
+        self.assertTrue(self.pump(6, lambda: "wifi" not in a.pool), "other rests while chosen is steady")
+        FakeBridge.behaviour["Cam A"] = "busy"
+        self.assertTrue(self.pump(5, lambda: self.shown() == "wifi"), "other starts again and is shown")
+
+    def test_both_dead_then_either_comes_back(self):
+        write_cfg(USB_THEN_WIFI)
+        FakeBridge.behaviour = {"wifi": "notfound", "Cam A": "busy"}
+        a = self.start()
+        self.pump(2)
+        self.assertIsNone(self.shown())
+        self.assertIn("No picture", a.status.cget("text"))
+        FakeBridge.behaviour["wifi"] = "good"
+        self.assertTrue(self.pump(3, lambda: self.shown() == "wifi"))
+        FakeBridge.behaviour["Cam A"] = "good"
+        self.assertTrue(self.pump(3, lambda: self.shown() == "Cam A"))
+
+    def test_a_shown_camera_that_stops_is_never_called_live(self):
+        write_cfg({"chosen": dict(SPEC_A, worked=True)})
+        FakeBridge.behaviour = {"Cam A": "good"}
+        a = self.start()
+        self.assertTrue(self.pump(3, lambda: self.shown() == "Cam A"))
+        self.assertTrue(a.status.cget("text").startswith("LIVE"))
+        FakeBridge.behaviour["Cam A"] = "unplugged"
+        self.assertTrue(self.pump(3, lambda: "No picture" in a.status.cget("text")))
+        self.assertIn("The last picture is kept", a.status.cget("text"))
+        self.assertIn("is not plugged in", a.status.cget("text"))
+
+    def test_clicking_the_shown_camera_makes_it_chosen(self):
+        write_cfg(USB_THEN_WIFI)
         FakeBridge.behaviour = {"wifi": "good", "Cam A": "busy"}
         a = self.start()
-        self.assertTrue(self.pump(6, lambda: a.bridge is not None and a.bridge.key == "wifi" and a.bridge.output))
-        self.assertTrue(getattr(a, "on_fallback", False))
-        self.assertEqual(disk_cfg().get("source", "usb"), "usb", "the chosen camera stays the remembered one")
-        FakeBridge.behaviour["Cam A"] = "good"           # the USB camera is free again
-        self.assertTrue(self.pump(6, lambda: a.bridge.key == "Cam A" and a.bridge.output))
-        self.assertFalse(a.on_fallback)
-
-
-class TestBlackPicture(WindowTest):
-    """Point 3: black is not a working picture, but a dark room is no reason to leave a camera."""
-
-    def test_black_new_camera_is_not_taken(self):
-        write_cfg({"source": "wifi", "user": "u", "path": "stream2"})
-        FakeBridge.behaviour = {"wifi": "good", "Cam A": "black"}
-        a = self.start()
-        self.assertTrue(self.pump(5, lambda: a.bridge is not None and a.bridge.state == "live"))
+        self.assertTrue(self.pump(4, lambda: self.shown() == "wifi"))
         wifi = a.bridge
-        choose(a, SPEC_A)
-        self.pump(4, lambda: getattr(a, "trial_spec", None) is None)
-        self.assertIs(a.bridge, wifi)
-        self.assertIn("black", a.status.cget("text"))
+        a.pick_wifi()                                   # the camera that is shown
+        self.assertEqual(a.chosen["source"], "wifi")
+        self.assertEqual(disk_cfg()["chosen"]["source"], "wifi")
+        FakeBridge.behaviour["Cam A"] = "good"          # the old one comes back
+        self.pump(2.5)
+        self.assertIs(a.bridge, wifi, "no automatic return after the shown camera was pressed")
+        self.assertFalse(wifi.stopped, "pressing never restarts a running camera")
 
-    def test_dark_room_does_not_switch_away_from_a_camera_that_worked(self):
-        write_cfg({"source": "usb", "usb_name": "Cam A", "usb_path": PATH_A, "user": "u",
-                   "fallback": {"source": "wifi"}})
+    def test_dark_room_never_switches_away_from_a_camera_that_worked(self):
+        write_cfg(USB_THEN_WIFI)
         FakeBridge.behaviour = {"wifi": "good", "Cam A": "black"}
         a = self.start()
-        self.pump(3.5)                                    # longer than FALLBACK_AFTER
-        self.assertEqual(a.bridge.key, "Cam A")
-        self.assertFalse(any(b.key == "wifi" for b in FakeBridge.made), "no switch just because it is dark")
-        self.assertIn("The picture is black", a.status.cget("text"))
+        self.assertTrue(self.pump(3, lambda: self.shown() == "Cam A"))
+        self.pump(2)
+        self.assertEqual(self.shown(), "Cam A")
+        self.assertIn("very dark", a.status.cget("text"))
+
+    def test_black_new_camera_is_never_shown(self):
+        FakeBridge.behaviour = {"wifi": "good", "Cam A": "black"}
+        a, wifi = self.wifi_shown()
+        a.choose(SPEC_A)
+        self.pump(2)
+        self.assertIs(a.bridge, wifi)
+        self.assertIn("shows only black", a.status.cget("text"))
 
 
 class TestReport(WindowTest):
-    """Point 4: the report holds a fixed list of fields: no address, stream path, login or raw log."""
+    """The report holds a fixed list of fields: no address, stream path, login, raw error or log."""
 
-    def test_report_has_no_address_path_login_or_log(self):
-        write_cfg({"source": "usb", "usb_name": "Cam A", "usb_path": PATH_A, "user": "camuser",
-                   "ip": "192.168.77.21", "ip_manual": "192.168.77.21:8554",
-                   "path": "live/ch00_1?user=admin&pwd=hunter2", "fallback": {"source": "wifi"}})
+    def test_report_has_no_address_path_login_raw_error_or_log(self):
+        write_cfg({"user": "camuser", "ip": "192.168.77.21", "ip_manual": "192.168.77.21:8554",
+                   "path": "live/ch00_1?user=admin&pwd=hunter2", "chosen": dict(SPEC_A, worked=True),
+                   "other": {"source": "wifi", "worked": True}})
         with open(A.LOG, "a", encoding="utf-8") as f:
             f.write("2026-12-26 10:00:00 connecting to 192.168.77.21 /live/ch00_1?user=admin&pwd=hunter2\n")
         a = self.start()
         self.pump(1)
-        text = a.report_text()
-        for bad in ("192.168.77", "ch00_1", "hunter2", "camuser", "connecting to", "8554"):
+        b = a.worker(a.chosen)
+        b.history.append("12:00:00 " + bridge.reason_of(OSError(5, r"Access denied C:\Users\someone\secret")))
+        text = a.report_text().replace("@@CAMERAS@@", "\n".join(a.camera_lines()))
+        for bad in ("192.168.77", "ch00_1", "hunter2", "camuser", "connecting to", "8554", "secret", "someone"):
             self.assertNotIn(bad, text)
+        self.assertIn("system (code 5)", text)
         self.assertIn("Cameras on this PC", text)
         self.assertIn("vid_1111 pid_0001", text)
 
 
-class TestStatusAndQuit(WindowTest):
+class TestStatusQuitSettings(WindowTest):
     def test_measured_rate_is_shown_with_a_hint_when_low(self):
-        """Point 5 (part): the measured frame rate is shown, and a low one is explained."""
+        write_cfg({"chosen": dict(SPEC_A, worked=True)})
         a = self.start()
-        self.pump(0.5)
-        b = FakeBridge(dict(name="Cam A", path=PATH_A), out_size=(640, 480))
-        b.state, b.fps, b.frames, b.src_size, b.last_frame_t = "live", 15.0, 200, (1920, 1080), time.perf_counter()
-        a.bridge, a.active_spec, a.want_live, a.kind = b, SPEC_A, True, "usb"
-        a.cfg.update(usb_name="Cam A", usb_path=PATH_A)
-        self.pump(0.4)
+        self.assertTrue(self.pump(3, lambda: self.shown() == "Cam A"))
+        a.bridge.fixed_fps = 15.0
+        self.pump(3, lambda: a.bridge.frames > 70)
+        self.pump(0.3)
         text = a.status.cget("text")
         self.assertIn("15.0 fps", text)
         self.assertIn("only 15 pictures a second", text)
 
     def test_unplugged_twin_is_never_used_silently(self):
-        """Point 5 (twins): a camera of the same model elsewhere is not opened by itself."""
         twin = dict(CAM_A, path=PATH_B)
         self.assertIsNone(camera_list.find([twin], PATH_A, "Cam A"))
         self.assertTrue(camera_list.same_name_elsewhere([twin], PATH_A, "Cam A"))
         self.cams = [twin]
+        FakeBridge.behaviour = {"Cam A": "unplugged"}
+        write_cfg({"chosen": dict(SPEC_A, worked=True)})
         a = self.start()
-        self.pump(0.5)
-        b = FakeBridge(dict(name="Cam A", path=PATH_A))
-        b.state, b.problem = "error", "unplugged"
-        a.bridge, a.active_spec, a.want_live, a.kind = b, SPEC_A, True, "usb"
-        a.cfg.update(usb_name="Cam A", usb_path=PATH_A)
-        self.pump(0.4)
-        self.assertIn("press its button", a.status.cget("text"))
+        self.pump(1)
+        self.assertIn("press its button once", a.status.cget("text"))
 
     def test_quit_does_not_freeze(self):
-        """Point 5 (quit): the window closes at once even if a camera takes long to let go."""
         FakeBridge.stop_delay = 5.0
-        write_cfg({"source": "usb", "usb_name": "Cam A", "usb_path": PATH_A})
+        write_cfg({"chosen": dict(SPEC_A, worked=True)})
         a = self.start()
-        self.pump(3, lambda: a.bridge is not None and a.bridge.state == "live")
+        self.pump(3, lambda: self.shown() == "Cam A")
         t = time.perf_counter()
         a.quit()
         self.assertLess(time.perf_counter() - t, 0.5)
@@ -316,11 +368,7 @@ class TestStatusAndQuit(WindowTest):
         self.assertTrue(self.pump(6, lambda: not self.alive()))
         self.root = None
 
-
-class TestSettingsFile(WindowTest):
-    """Point 5 (settings): a damaged file never stops the start; nothing is lost."""
-
-    def test_unreadable_file_is_kept_and_app_starts(self):
+    def test_unreadable_settings_file_is_kept_and_app_starts(self):
         os.makedirs(A.DATA, exist_ok=True)
         with open(A.CFG, "w") as f:
             f.write("{not json")
@@ -330,16 +378,25 @@ class TestSettingsFile(WindowTest):
         self.assertTrue(any(n.startswith("config.json.broken-") for n in os.listdir(A.DATA)))
 
     def test_wrong_types_fall_back_to_defaults(self):
-        write_cfg({"cx": "abc", "cy": float("nan"), "zoom_level": "huge", "source": 5, "fallback": "x",
-                   "usb_name": 3, "autostart": "yes", "output": 7})
+        write_cfg({"cx": "abc", "cy": float("nan"), "zoom_level": "huge", "chosen": "x", "other": 5,
+                   "autostart": "yes", "output": 7, "user": 3})
         a = self.start()
         self.pump(0.3)
         self.assertEqual((a.zoom, a.cx, a.cy), (1.0, 0.5, 0.5))
-        self.assertIsNone(a.cfg["fallback"])
+        self.assertIsNone(a.chosen)
+        self.assertIsNone(a.other)
         self.assertIs(a.cfg["autostart"], False)
 
+    def test_settings_from_older_versions_are_carried_over(self):
+        self.assertEqual(A.clean_cfg({"user": "u", "zoom": "2x"})["chosen"], {"source": "wifi", "worked": True})
+        self.assertEqual(A.clean_cfg({"user": "u", "zoom": "2x"})["zoom_level"], 2.0)
+        old = A.clean_cfg({"source": "usb", "usb_name": "Cam A", "usb_path": PATH_A, "fallback": {"source": "wifi"}})
+        self.assertEqual(old["chosen"], dict(SPEC_A, worked=True))
+        self.assertEqual(old["other"], {"source": "wifi", "worked": True})
+        self.assertNotIn("source", old)
+
     def test_unreadable_password_is_kept_and_saving_is_one_step(self):
-        write_cfg({"source": "wifi", "user": "u", "password_dpapi": "00ff00ff"})
+        write_cfg({"chosen": {"source": "wifi", "worked": True}, "user": "u", "password_dpapi": "00ff00ff"})
         cfg = A.load_cfg()
         self.assertEqual(cfg["password"], "")
         A.save_cfg(cfg)
@@ -349,9 +406,21 @@ class TestSettingsFile(WindowTest):
         self.assertFalse(os.path.exists(A.CFG + ".tmp"))
 
 
+class TestRoles(unittest.TestCase):
+    def test_choose_roles(self):
+        usb = dict(SPEC_A, worked=True)
+        wifi = {"source": "wifi", "worked": True}
+        new = {"source": "usb", "usb_name": "Cam B", "usb_path": PATH_B}
+        # a new camera while Wi-Fi is shown: Wi-Fi becomes other
+        self.assertEqual(A.choose_roles(new, wifi, None, wifi), (dict(new, worked=False), wifi))
+        # pressing the shown other: roles swap, both keep their "worked" mark
+        self.assertEqual(A.choose_roles({"source": "wifi"}, usb, wifi, wifi), (wifi, usb))
+        # a camera that never worked never becomes other
+        self.assertEqual(A.choose_roles(new, dict(usb, worked=False), None, None), (dict(new, worked=False), None))
+
+
 class TestPreview(unittest.TestCase):
     def test_wifi_preview_is_cropped_like_the_webcam(self):
-        """Point 5 (preview): a wide picture is cropped to 4:3, never squeezed."""
         f = np.full((720, 1280, 3), 100, np.uint8)
         f[:, :100] = (0, 0, 255)                          # a red edge that the 4:3 crop cuts away
         p = A.preview_frame(cv2, f)
@@ -359,28 +428,31 @@ class TestPreview(unittest.TestCase):
         self.assertLess(int(p[..., 2].max()) - 100, 5, "the cut-away edge must not show in the preview")
 
 
-# ---------------------------------------------------------------- fake camera (for the engine tests)
+# ---------------------------------------------------------------- fake camera (for the worker tests)
 class FakeCapture:
-    plan: dict = {}            # (w, h, fourcc) or "default" -> (kind, fps); kind: good / dead / black
+    plan: dict = {}            # (w, h, fourcc) / "default" / "url" / "*" -> (kind, fps[, real size])
     opens: list = []
     calls: list = []
+    raise_after = 0            # read() raises after this many frames (0 = never)
 
     def __init__(self, index, api=None, params=None):
         self.p = {"w": 640, "h": 480, "fcc": "YUY2"}
-        self.custom = False
-        self.my_calls = []
+        self.url = isinstance(index, str)
+        self.custom = self.url
+        self.my_calls, self.n = [], 0
         FakeCapture.calls.append(self.my_calls)
-        if params:
+        if params and not self.url:
             d = dict(zip(params[::2], params[1::2]))
             self.p["w"] = d.get(cv2.CAP_PROP_FRAME_WIDTH, self.p["w"])
             self.p["h"] = d.get(cv2.CAP_PROP_FRAME_HEIGHT, self.p["h"])
             if cv2.CAP_PROP_FOURCC in d:
-                c = d[cv2.CAP_PROP_FOURCC]
-                self.p["fcc"] = bytes((c >> s) & 255 for s in (0, 8, 16, 24)).decode()
+                self.p["fcc"] = bridge.fourcc_str(d[cv2.CAP_PROP_FOURCC])
             self.custom = True
         FakeCapture.opens.append(self.key())
 
     def key(self):
+        if self.url:
+            return "url"
         return (self.p["w"], self.p["h"], self.p["fcc"]) if self.custom else "default"
 
     def isOpened(self):
@@ -393,9 +465,7 @@ class FakeCapture:
         elif prop == cv2.CAP_PROP_FRAME_HEIGHT:
             self.p["h"], self.custom = int(v), True
         elif prop == cv2.CAP_PROP_FOURCC:
-            self.p["fcc"], self.custom = bytes((int(v) >> s) & 255 for s in (0, 8, 16, 24)).decode(), True
-        if self.custom and FakeCapture.opens and FakeCapture.opens[-1] != self.key():
-            FakeCapture.opens.append(self.key())
+            self.p["fcc"], self.custom = bridge.fourcc_str(v), True
         return True
 
     def get(self, prop):
@@ -408,29 +478,33 @@ class FakeCapture:
         return 0
 
     def read(self):
-        kind, fps = FakeCapture.plan.get(self.key(), FakeCapture.plan.get("*", ("dead", 30)))
+        plan = FakeCapture.plan.get(self.key(), FakeCapture.plan.get("*", ("dead", 30)))
+        kind, fps = plan[0], plan[1]
         if kind == "dead":
             time.sleep(0.05)
             return False, None
+        if FakeCapture.raise_after and self.n >= FakeCapture.raise_after:
+            raise cv2.error(r"camera exploded at C:\Users\someone\secret")
         time.sleep(1.0 / fps)
-        value = 0 if kind == "black" else 120
-        return True, np.full((self.p["h"], self.p["w"], 3), value, np.uint8)
+        self.n += 1
+        w, h = plan[2] if len(plan) > 2 else (self.p["w"], self.p["h"])
+        return True, np.full((h, w, 3), 0 if kind == "black" else 120, np.uint8)
 
     def release(self):
         pass
 
 
-class EngineTest(unittest.TestCase):
+class WorkerTest(unittest.TestCase):
     modes = [(1920, 1080, 30.0, "MJPG"), (1280, 720, 30.0, "MJPG"), (640, 480, 30.0, "YUY2")]
 
     def setUp(self):
-        FakeCapture.plan, FakeCapture.opens, FakeCapture.calls = {}, [], []
+        FakeCapture.plan, FakeCapture.opens, FakeCapture.calls, FakeCapture.raise_after = {}, [], [], 0
         cv2.VideoCapture = FakeCapture
         cam = dict(CAM_A, modes=self.modes)
         camera_list.list_cameras = lambda modes_for=None: [dict(cam)]
         camera_list.privacy_block = lambda: ""
-        self.saved = (getattr(bridge, "FIRST_FRAME_SECS", 4.0), getattr(bridge, "PROBE_SECS", 1.2))
-        bridge.FIRST_FRAME_SECS, bridge.PROBE_SECS = 0.4, 0.3
+        self.saved = (bridge.FIRST_FRAME_SECS, bridge.PROBE_SECS, switcher.STEADY)
+        bridge.FIRST_FRAME_SECS, bridge.PROBE_SECS, switcher.STEADY = 0.4, 0.3, 0.6
         self.b = None
 
     def tearDown(self):
@@ -439,11 +513,11 @@ class EngineTest(unittest.TestCase):
         cv2.VideoCapture = REAL_VIDEOCAPTURE
         camera_list.list_cameras = REAL_LIST
         camera_list.privacy_block = REAL_PRIVACY
-        bridge.FIRST_FRAME_SECS, bridge.PROBE_SECS = self.saved
+        bridge.FIRST_FRAME_SECS, bridge.PROBE_SECS, switcher.STEADY = self.saved
 
-    def engine(self, output=False):
-        self.b = bridge.Bridge({"name": "Cam A", "path": PATH_A}, out_size=(640, 480), obs=False, win11=False,
-                               log=lambda m: None, **engine_kwargs(output))
+    def worker(self, **kw):
+        self.b = bridge.Bridge(kw.pop("source", {"name": "Cam A", "path": PATH_A}), out_size=(640, 480), obs=False,
+                               win11=False, output=kw.pop("output", False), log=lambda m: None, **kw)
         self.b.start()
         return self.b
 
@@ -456,12 +530,10 @@ class EngineTest(unittest.TestCase):
         return pred()
 
 
-class TestModes(EngineTest):
-    """Point 2: opening is not success; a mode counts only once real frames came."""
-
+class TestModes(WorkerTest):
     def test_mode_that_opens_but_sends_nothing_is_left_for_a_lower_one(self):
         FakeCapture.plan = {(1920, 1080, "MJPG"): ("dead", 30), (1280, 720, "MJPG"): ("good", 30)}
-        b = self.engine()
+        b = self.worker()
         self.assertTrue(self.wait(lambda: b.state == "live", 8), b.history)
         self.assertEqual(b.mode[:2], (1280, 720))
         time.sleep(1.0)
@@ -469,48 +541,73 @@ class TestModes(EngineTest):
 
     def test_falls_back_to_vga_then_the_camera_default(self):
         FakeCapture.plan = {(640, 480, "YUY2"): ("good", 30)}
-        b = self.engine()
+        b = self.worker()
         self.assertTrue(self.wait(lambda: b.state == "live", 10), b.history)
         self.assertEqual(b.mode, (640, 480, 30.0, "YUY2"))
         self.b.stop()
         FakeCapture.plan = {"default": ("good", 30)}
-        b = self.engine()
+        b = self.worker()
         self.assertTrue(self.wait(lambda: b.state == "live", 12), b.history)
         self.assertIsNone(b.mode)
 
     def test_asks_for_30_fps_before_the_format_and_measures_the_rate(self):
-        """Point 5 (fps): 30 fps is asked for (frame rate first, format last) and the real rate is measured."""
         FakeCapture.plan = {(1920, 1080, "MJPG"): ("good", 15)}
-        b = self.engine()
+        b = self.worker()
         self.assertTrue(self.wait(lambda: b.state == "live", 8), b.history)
         seq = [p for p, _ in FakeCapture.calls[0]]
-        self.assertTrue(seq and seq[0] == cv2.CAP_PROP_FPS, "30 fps must be asked for first")
+        self.assertEqual(seq[0], cv2.CAP_PROP_FPS)
         self.assertEqual(dict(FakeCapture.calls[0])[cv2.CAP_PROP_FPS], 30)
         self.assertEqual(seq[-1], cv2.CAP_PROP_FOURCC)
-        self.assertTrue(10 <= getattr(b, "probe_fps", 0) <= 20, getattr(b, "probe_fps", None))
+        self.assertTrue(10 <= b.probe_fps <= 20, b.probe_fps)
         self.assertTrue(self.wait(lambda: 10 <= b.fps <= 20, 3), b.fps)
 
+    def test_size_and_format_are_read_back_from_the_first_real_frame(self):
+        FakeCapture.plan = {(1920, 1080, "MJPG"): ("good", 30, (1280, 720))}   # asked 1080p, delivers 720p
+        b = self.worker()
+        self.assertTrue(self.wait(lambda: b.state == "live", 8), b.history)
+        self.assertEqual(b.got, (1280, 720, "MJPG"))
+        self.assertEqual(b.src_size, (1280, 720))
 
-class TestBlackEngine(EngineTest):
-    """Point 3: black frames do not count as a working picture."""
 
-    def test_black_frames_are_flagged_and_not_confirmed(self):
+class TestWorkerPicture(WorkerTest):
+    def test_black_frames_are_no_good_frames_until_the_camera_has_worked(self):
         FakeCapture.plan = {"*": ("black", 30)}
-        b = self.engine()
-        self.assertTrue(self.wait(lambda: b.state == "live" and getattr(b, "black", False), 12), b.history)
-        self.assertFalse(b.confirmed)
+        b = self.worker()
+        self.assertTrue(self.wait(lambda: b.state == "live" and b.black, 12), b.history)
+        self.assertEqual(b.last_good, 0.0)
+        self.assertFalse(b.worked)
         FakeCapture.plan = {"*": ("good", 30)}
-        self.assertTrue(self.wait(lambda: b.confirmed and not b.black, 4))
+        self.assertTrue(self.wait(lambda: b.worked and switcher.steady(b.seen(), time.perf_counter()) > 0.5, 6))
+        FakeCapture.plan = {"*": ("black", 30)}                  # now a dark room: still good frames
+        time.sleep(1.0)
+        self.assertLess(time.perf_counter() - b.last_good, 0.3)
 
-
-class TestTrialEngine(EngineTest):
-    def test_an_engine_under_test_feeds_no_webcam_until_it_takes_over(self):
+    def test_a_worker_under_test_feeds_no_webcam_until_its_output_is_on(self):
         FakeCapture.plan = {"*": ("good", 30)}
-        b = self.engine(output=False)
-        self.assertTrue(self.wait(lambda: b.confirmed, 8))
+        b = self.worker(output=False)
+        self.assertTrue(self.wait(lambda: b.worked, 8))
         self.assertEqual(b._last_sent, 0.0)
         b.set_output(True)
         self.assertTrue(self.wait(lambda: b._last_sent > 0, 2))
+
+    def test_raw_error_text_never_reaches_the_history(self):
+        FakeCapture.plan = {"*": ("good", 30)}
+        FakeCapture.raise_after = 20
+        b = self.worker()
+        self.assertTrue(self.wait(lambda: any("opencv (code" in h for h in b.history), 10), b.history)
+        self.assertFalse(any("secret" in h or "someone" in h for h in b.history), b.history)
+
+    def test_wifi_worker_keeps_looking_for_the_camera(self):
+        calls = []
+
+        def resolve():
+            calls.append(1)
+            return (None, "not found on 192.168.1.0/24") if len(calls) < 3 else ("rtsp://cam/stream2", "")
+        FakeCapture.plan = {"url": ("good", 30)}
+        b = self.worker(source={"source": "wifi"}, resolve=resolve)
+        self.assertTrue(self.wait(lambda: b.state == "live", 10), b.history)
+        self.assertGreaterEqual(len(calls), 3)
+        self.assertFalse(any("192.168" in h for h in b.history), "addresses stay out of the history")
 
 
 if __name__ == "__main__":
