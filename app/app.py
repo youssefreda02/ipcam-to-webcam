@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
 import os
 import platform
+import shutil
 import socket
 import subprocess
 import sys
@@ -27,7 +29,7 @@ from tkinter import ttk
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from bridge import Bridge, clamp_centre, view_rect  # noqa: E402
+from bridge import Bridge, clamp_centre, fit, mode_label, view_rect  # noqa: E402
 from discover import find_camera  # noqa: E402
 import camera_list  # noqa: E402
 import win11cam  # noqa: E402
@@ -63,11 +65,12 @@ USB_OUT = ((640, 480), 30)     # what "IPCam Webcam" carries
 
 
 def zoom_factor(label) -> float:
-    """1.5, "1.5x" or the old "1x (no zoom)" labels."""
+    """1.5, "1.5x" or the old "1x (no zoom)" labels; anything else is 1x."""
     try:
-        return min(max(float(str(label).split("x")[0]), 1.0), ZOOM_STEPS[-1])
+        z = float(str(label).split("x")[0])
     except ValueError:
         return 1.0
+    return min(max(z, 1.0), ZOOM_STEPS[-1]) if math.isfinite(z) else 1.0
 
 
 # What the virtual webcam offers for a Wi-Fi camera: (label, size or None = camera's own, fps)
@@ -119,30 +122,116 @@ def _dpapi(data: bytes, protect: bool) -> bytes:
         ctypes.windll.kernel32.LocalFree(blob_out.pbData)
 
 
-def load_cfg() -> dict:
-    cfg = {"user": "", "password": "", "ip": "", "ip_manual": "", "path": "stream2", "autostart": False,
-           "source": "", "usb_name": "", "usb_path": "", "cx": 0.5, "cy": 0.5}
-    cfg["_fresh"] = not os.path.exists(CFG)
-    try:
-        with open(CFG, encoding="utf-8") as f:
-            cfg.update(json.load(f))
-        if cfg.get("password_dpapi"):
-            cfg["password"] = _dpapi(bytes.fromhex(cfg.pop("password_dpapi")), False).decode()
-    except (OSError, ValueError):
-        pass
-    if "zoom_level" not in cfg:                       # settings from v0.2.x
+DEFAULTS = {"user": "", "password": "", "ip": "", "ip_manual": "", "path": "stream2", "autostart": False,
+            "source": "", "usb_name": "", "usb_path": "", "cx": 0.5, "cy": 0.5, "zoom_level": 1.0,
+            "output": OUTPUTS[0][0], "fallback": None}
+TEXT_KEYS = ("user", "password", "ip", "ip_manual", "path", "usb_name", "usb_path", "output")
+
+
+def _clean_spec(spec):
+    """A remembered camera: {"source": "usb", "usb_name", "usb_path"} or {"source": "wifi"}."""
+    if not isinstance(spec, dict) or spec.get("source") not in ("usb", "wifi"):
+        return None
+    if spec["source"] == "wifi":
+        return {"source": "wifi"}
+    name, path = spec.get("usb_name"), spec.get("usb_path")
+    if not isinstance(name, str) or not isinstance(path, str) or not name:
+        return None
+    return {"source": "usb", "usb_name": name, "usb_path": path}
+
+
+def clean_cfg(raw) -> dict:
+    """Every setting with the right type; anything odd goes back to its default, so a
+    damaged settings file can never stop the app from starting."""
+    cfg = dict(DEFAULTS)
+    if isinstance(raw, dict):
+        cfg.update(raw)
+    for k in TEXT_KEYS:
+        if not isinstance(cfg.get(k), str):
+            cfg[k] = DEFAULTS[k]
+    cfg["autostart"] = cfg.get("autostart") is True
+    if cfg.get("source") not in ("", "usb", "wifi"):
+        cfg["source"] = ""
+    for k in ("cx", "cy"):
+        try:
+            v = float(cfg[k])
+            cfg[k] = min(max(v, 0.0), 1.0) if math.isfinite(v) else 0.5
+        except (TypeError, ValueError):
+            cfg[k] = 0.5
+    if "zoom_level" not in (raw if isinstance(raw, dict) else {}):    # settings from v0.2.x
         cfg["zoom_level"] = zoom_factor(cfg.get("zoom", 1.0))
+    else:
+        cfg["zoom_level"] = zoom_factor(cfg.get("zoom_level"))
+    if cfg.get("output") not in [o[0] for o in OUTPUTS]:
+        cfg["output"] = OUTPUTS[0][0]
+    cfg["fallback"] = _clean_spec(cfg.get("fallback"))
+    if cfg["source"] == "usb" and not cfg["usb_name"]:
+        cfg["source"] = ""
+    if not isinstance(cfg.get("password_dpapi", ""), str):
+        cfg.pop("password_dpapi", None)
+    return cfg
+
+
+def _read_json(path: str):
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError("not a settings object")
+    return data
+
+
+def load_cfg() -> dict:
+    fresh = not os.path.exists(CFG)
+    raw = {}
+    if not fresh:
+        try:
+            raw = _read_json(CFG)
+        except (OSError, ValueError) as e:
+            keep = CFG + time.strftime(".broken-%Y%m%d-%H%M%S")
+            try:
+                shutil.copy2(CFG, keep)
+            except OSError:
+                pass
+            log(f"settings file unreadable ({e}); kept a copy, using the backup")
+            try:
+                raw = _read_json(CFG + ".bak")
+            except (OSError, ValueError):
+                raw = {}
+    cfg = clean_cfg(raw)
+    cfg["_fresh"] = fresh
+    blob = cfg.pop("password_dpapi", "")
+    if blob:
+        try:
+            cfg["password"] = _dpapi(bytes.fromhex(blob), False).decode()
+        except (OSError, ValueError, UnicodeDecodeError):
+            cfg["_password_blob"] = blob     # unreadable here: keep it exactly as it was
     if not cfg.get("source") and cfg.get("user"):     # v0.2.x only had the Wi-Fi camera
         cfg["source"] = "wifi"
     return cfg
 
 
 def save_cfg(cfg: dict) -> None:
-    os.makedirs(DATA, exist_ok=True)
-    out = {k: v for k, v in cfg.items() if k != "password" and not k.startswith("_")}
-    out["password_dpapi"] = _dpapi(cfg.get("password", "").encode(), True).hex()
-    with open(CFG, "w", encoding="utf-8") as f:
-        json.dump(out, f, indent=1)
+    """Written in one step (temp file, then rename), after keeping the last good file."""
+    try:
+        os.makedirs(DATA, exist_ok=True)
+        out = {k: v for k, v in cfg.items() if k != "password" and not k.startswith("_")}
+        if cfg.get("password") or not cfg.get("_password_blob"):
+            out["password_dpapi"] = _dpapi(cfg.get("password", "").encode(), True).hex()
+        else:
+            out["password_dpapi"] = cfg["_password_blob"]
+        tmp = CFG + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(out, f, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            _read_json(CFG)
+            shutil.copy2(CFG, CFG + ".bak")
+        except (OSError, ValueError):
+            pass
+        os.replace(tmp, CFG)
+    except OSError as e:
+        log(f"could not save the settings: {e}")
 
 
 def vcam_installed() -> bool:
@@ -432,41 +521,94 @@ class WifiDialog:
         ip = self.v_ip.get().strip()
         cfg = self.app.cfg
         cfg.update(user=self.v_user.get().strip(), password=self.v_pw.get(), path=path, output=self.v_out.get(),
-                   ip_manual="" if ip.lower() in ("", "auto") else ip, source="wifi")
+                   ip_manual="" if ip.lower() in ("", "auto") else ip)
         cfg.pop("stream", None)
+        cfg.pop("_password_blob", None)
         save_cfg(cfg)
         self.top.destroy()
-        self.app.show_cameras(self.app.cams)
-        self.app.connect_wifi()
+        self.app.choose({"source": "wifi"}, again=True)
 
 
 # ---------------------------------------------------------------- the window
+TRIAL_SECS = 15        # a newly picked camera must show a real picture within this time
+FALLBACK_AFTER = 20    # the camera in use gives no picture this long: try the one that worked before
+FALLBACK_RETRY = 60    # after a failed try of that one, wait this long
+NOTICE_SECS = 30       # how long "could not switch" stays on screen
+
+
+def spec_of(cfg: dict):
+    if cfg.get("source") == "usb" and cfg.get("usb_name"):
+        return {"source": "usb", "usb_name": cfg["usb_name"], "usb_path": cfg.get("usb_path", "")}
+    if cfg.get("source") == "wifi":
+        return {"source": "wifi"}
+    return None
+
+
+def same_spec(a, b) -> bool:
+    if not a or not b or a.get("source") != b.get("source"):
+        return False
+    if a["source"] == "wifi":
+        return True
+    if a.get("usb_path") or b.get("usb_path"):
+        return a.get("usb_path", "").lower() == b.get("usb_path", "").lower()
+    return a.get("usb_name") == b.get("usb_name")
+
+
+def spec_label(spec) -> str:
+    if not spec:
+        return "no camera"
+    return "the Wi-Fi camera" if spec["source"] == "wifi" else f'"{spec["usb_name"]}"'
+
+
+def preview_frame(cv2, f):
+    """The preview shows exactly what "IPCam Webcam" carries: the same 4:3 crop."""
+    return fit(cv2, f, (PREV_W, PREV_H))
+
+
+def vidpid(path: str) -> str:
+    p = path.lower()
+    i = p.find("vid_")
+    return p[i:i + 17].replace("&", " ") if i >= 0 else ""
+
+
 class App:
     def __init__(self, root: tk.Tk, autostart: bool):
         self.root = root
         self.cfg = load_cfg()
-        self.bridge: Bridge | None = None
-        self.kind = ""             # what the bridge reads: "usb" / "wifi"
-        self.busy = False
-        self.want_live = False
-        self.err_since = 0.0
+        self.bridge: Bridge | None = None      # feeds the webcams
+        self.active_spec = None
+        self.active_trusted = False            # it has worked before: a dark picture is no reason to leave it
+        self.active_saved = False
+        self.trial: Bridge | None = None       # a camera being tested, output off
+        self.trial_spec = None
+        self.trial_purpose = ""                # pick / fallback / return
+        self.trial_started = 0.0
+        self.tokens = {"active": 0, "trial": 0}
+        self.on_fallback = False
+        self.bad_since = 0.0
+        self.next_fallback = 0.0
+        self.notice = ("", MUTED, 0.0)
+        self.wifi_msg = ""
         self.photo = None
         self.cams: list[dict] = []
         self.cam_key = None
         self.first_list = True
         self.closing = False
         self.bridge_lock = threading.Lock()
+        self.last_manage = 0.0
+        self.last_wifi_search = 0.0
+        self.tick_id = None
         self.zoom = zoom_factor(self.cfg.get("zoom_level", 1.0))
-        self.cx, self.cy = float(self.cfg.get("cx", 0.5)), float(self.cfg.get("cy", 0.5))
+        self.cx, self.cy = self.cfg["cx"], self.cfg["cy"]
 
+        global PREV_W, PREV_H
+        if root.winfo_screenheight() < 800:          # small screens (1366x768 ...)
+            PREV_W, PREV_H = 400, 300
         root.title(f"{APP} {VERSION}")
         root.configure(bg=BG)
         root.resizable(False, False)
         root.protocol("WM_DELETE_WINDOW", root.iconify)   # X = minimize; Quit stops it
 
-        global PREV_W, PREV_H
-        if root.winfo_screenheight() < 800:          # small screens (1366x768 ...)
-            PREV_W, PREV_H = 400, 300
         head = tk.Frame(root, bg=BG)
         head.grid(row=0, column=0, columnspan=2, sticky="we", padx=16, pady=(10, 2))
         tk.Label(head, text=APP, bg=BG, fg=ACCENT, font=F_TITLE).pack(side="left")
@@ -533,27 +675,28 @@ class App:
             self.b_drv.pack(anchor="w", pady=4)
         if autostart:
             root.iconify()
-        threading.Thread(target=self.watch_cameras, daemon=True).start()
+        self.cam_box = {"cams": None, "stop": threading.Event()}
+        threading.Thread(target=App.watch_cameras, args=(self.cam_box,), daemon=True).start()
         root.after(300, self.tick)
 
     def heading(self, parent, text: str) -> None:
         tk.Label(parent, text=text, bg=BG, fg=ACCENT, font=F_HEAD).pack(anchor="w", pady=(10, 4))
 
     def set_status(self, text: str, color: str = MUTED) -> None:
-        if self.status.cget("text") != text:
+        if self.status.cget("text") != text or self.status.cget("fg") != color:
             self.status.config(text=text, fg=color)
 
     # -------------------------------------------------------------- camera list
-    def watch_cameras(self) -> None:
-        while not self.closing:
+    @staticmethod
+    def watch_cameras(box: dict) -> None:
+        """Lists the cameras every 3 s. Holds no window objects: Tk objects must only
+        ever be touched (and freed) by the window's own thread."""
+        while not box["stop"].is_set():
             try:
-                cams = camera_list.list_cameras()
+                box["cams"] = camera_list.list_cameras()
             except Exception as e:      # never let the list thread die
                 log(f"camera list failed: {e}")
-                cams = None
-            if cams is not None and not self.closing:
-                self.root.after(0, self.show_cameras, cams)
-            time.sleep(3)
+            box["stop"].wait(3)
 
     def offered(self, cams: list[dict]) -> list[dict]:
         if SHOW_ALL:
@@ -561,10 +704,13 @@ class App:
         return [c for c in cams if not c["virtual"]]
 
     def show_cameras(self, cams: list[dict]) -> None:
+        if self.closing:
+            return
         self.cams = cams
         real = self.offered(cams)
-        key = (tuple((c["name"], c["path"]) for c in real), self.cfg.get("source"), self.cfg.get("usb_path"),
-               self.cfg.get("usb_name"))
+        act, tri, pref = self.active_spec or {}, self.trial_spec or {}, spec_of(self.cfg) or {}
+        key = (tuple((c["name"], c["path"]) for c in real), tuple(sorted(act.items())),
+               tuple(sorted(tri.items())), tuple(sorted(pref.items())))
         if key != self.cam_key:
             self.cam_key = key
             for w in self.cam_frame.winfo_children():
@@ -572,24 +718,24 @@ class App:
             if not real:
                 tk.Label(self.cam_frame, text="No USB camera found yet.\nPlug it in: it shows up here by itself.",
                          bg=BG, fg=ACCENT, font=F_TEXT, justify="left").pack(anchor="w", pady=(0, 4))
-            sel = camera_list.find(real, self.cfg.get("usb_path", ""), self.cfg.get("usb_name", "")) \
-                if self.cfg.get("source") == "usb" else None
             names = [c["name"] for c in real]
             for c in real:
+                spec = {"source": "usb", "usb_name": c["name"], "usb_path": c["path"]}
                 label = c["name"]
                 if names.count(label) > 1:          # two cameras of one model
                     label += f"  ({[x['index'] for x in real if x['name'] == c['name']].index(c['index']) + 1})"
-                on = sel is not None and sel["index"] == c["index"]
-                b = big_button(self.cam_frame, label, lambda c=c: self.pick_usb(c), primary=on, width=30,
-                               anchor="w", wraplength=330, justify="left")
-                b.pack(fill="x", pady=3)
-            saved = self.cfg.get("source") == "usb" and self.cfg.get("usb_name") and sel is None
-            if saved:   # remembered camera, unplugged right now
-                big_button(self.cam_frame, f'{self.cfg["usb_name"]}  (not plugged in)', lambda: None,
-                           primary=True, width=30, anchor="w", state="disabled").pack(fill="x", pady=3)
-            big_button(self.cam_frame, "Wi-Fi / network camera", self.pick_wifi,
-                       primary=self.cfg.get("source") == "wifi", width=30, anchor="w").pack(fill="x", pady=3)
-            if self.cfg.get("source") == "wifi":
+                if same_spec(spec, tri):
+                    label += "   (trying ...)"
+                big_button(self.cam_frame, label, lambda s=spec: self.choose(s), primary=same_spec(spec, act),
+                           width=30, anchor="w", wraplength=330, justify="left").pack(fill="x", pady=3)
+            if pref.get("source") == "usb" and camera_list.find(real, pref.get("usb_path", ""),
+                                                               pref.get("usb_name", "")) is None:
+                big_button(self.cam_frame, f'{pref["usb_name"]}  (not plugged in)', lambda: None,
+                           primary=same_spec(pref, act), width=30, anchor="w", state="disabled").pack(fill="x", pady=3)
+            wifi = {"source": "wifi"}
+            big_button(self.cam_frame, "Wi-Fi / network camera" + ("   (trying ...)" if same_spec(wifi, tri) else ""),
+                       self.pick_wifi, primary=same_spec(wifi, act), width=30, anchor="w").pack(fill="x", pady=3)
+            if act.get("source") == "wifi" or tri.get("source") == "wifi":
                 self.b_wifi_set.pack(anchor="w", pady=(2, 0), after=self.cam_frame)
             else:
                 self.b_wifi_set.pack_forget()
@@ -598,103 +744,219 @@ class App:
             self.start_saved(real)
 
     def start_saved(self, real: list[dict]) -> None:
-        src = self.cfg.get("source")
-        if src == "usb" and self.cfg.get("usb_name"):
-            self.start_usb()
-        elif src == "wifi" and self.cfg.get("user"):
-            self.connect_wifi()
+        spec = spec_of(self.cfg)
+        if spec and (spec["source"] == "usb" or self.cfg.get("user") or self.cfg.get("ip_manual")):
+            self.start_active(spec, trusted=True)       # the camera that worked last time
         elif len(real) == 1 and not self.cfg.get("user"):
-            self.pick_usb(real[0])        # only one camera: nothing to choose
+            self.choose({"source": "usb", "usb_name": real[0]["name"], "usb_path": real[0]["path"]})
         else:
             self.set_status("Pick your camera on the right.", ACCENT)
 
-    def pick_usb(self, cam: dict) -> None:
-        same = self.cfg.get("source") == "usb" and self.cfg.get("usb_path") == cam["path"] and \
-            self.cfg.get("usb_name") == cam["name"]
-        if same and self.bridge and self.kind == "usb" and self.bridge.state == "live":
+    def pick_wifi(self) -> None:
+        if not self.cfg.get("user") and not self.cfg.get("ip_manual"):
+            self.open_wifi()
             return
-        self.cfg.update(source="usb", usb_name=cam["name"], usb_path=cam["path"])
+        self.choose({"source": "wifi"})
+
+    def open_wifi(self) -> None:
+        WifiDialog(self)
+
+    # -------------------------------------------------------------- which camera feeds the webcams
+    def healthy(self, b) -> bool:
+        return b is not None and b.state == "live" and not b.black and \
+            time.perf_counter() - b.last_frame_t < 3
+
+    def choose(self, spec: dict, again: bool = False) -> None:
+        """The user picked a camera. While the current one gives a real picture, the
+        new one is tested first, with the webcams still fed by the current one; it
+        takes over (and is remembered) only once it shows a real picture."""
+        if self.bridge and same_spec(spec, self.active_spec) and not again:
+            if self.trial:
+                self.cancel_trial()
+            return
+        if self.trial and same_spec(spec, self.trial_spec) and not again:
+            return
+        self.notice = ("", MUTED, 0.0)
+        if self.healthy(self.bridge) and not same_spec(spec, self.active_spec):
+            self.start_trial(spec, "pick")
+        else:
+            self.start_active(spec, trusted=False)
+
+    def start_active(self, spec: dict, trusted: bool) -> None:
+        self.cancel_trial()
+        self.active_spec, self.active_trusted, self.active_saved = spec, trusted, trusted
+        self.on_fallback = False
+        self.bad_since = time.perf_counter()
+        self.wifi_msg = ""
+        log(f"camera: {spec['source']}")
+        self._launch(spec, "active")
+        self.show_cameras(self.cams)
+
+    def start_trial(self, spec: dict, purpose: str) -> None:
+        self.cancel_trial()
+        self.trial_spec, self.trial_purpose, self.trial_started = spec, purpose, time.perf_counter()
+        self.wifi_msg = ""
+        log(f"trying {spec['source']} ({purpose})")
+        self._launch(spec, "trial")
+        self.show_cameras(self.cams)
+
+    def cancel_trial(self) -> None:
+        with self.bridge_lock:
+            t, self.trial = self.trial, None
+            self.tokens["trial"] += 1
+        self.trial_spec, self.trial_purpose = None, ""
+        if t:
+            threading.Thread(target=t.stop, daemon=True).start()
+
+    def _launch(self, spec: dict, role: str) -> None:
+        with self.bridge_lock:
+            self.tokens[role] += 1
+            token = self.tokens[role]
+        threading.Thread(target=self._build, args=(spec, role, token), daemon=True).start()
+
+    def _build(self, spec: dict, role: str, token: int) -> None:
+        output = role == "active"
+        if role == "active":       # a new main camera replaces one that gave no usable picture: let it go first
+            with self.bridge_lock:
+                old = self.bridge if token == self.tokens[role] else None
+                if old:
+                    self.bridge = None
+            if old:
+                old.stop()
+        if spec["source"] == "usb":
+            size, fps = USB_OUT
+            b = Bridge({"name": spec["usb_name"], "path": spec["usb_path"]}, vcam_fps=fps, out_size=size,
+                       log=log, output=output)
+        else:
+            cfg = dict(self.cfg)
+            hint = cfg.get("ip_manual") or cfg.get("ip", "")
+            ip, msg = find_camera(cfg["user"], cfg["password"], hint, path=cfg["path"], log=lambda m: None)
+            if token != self.tokens[role] or self.closing:
+                return
+            if not ip:
+                log(f"find: {msg}")
+                self.wifi_msg = msg
+                if role == "trial":
+                    self.trial_started = 0.0        # fail it at the next check
+                return
+            if not cfg.get("ip_manual"):
+                self.cfg["ip"] = ip
+            cred = ""
+            if cfg["user"]:
+                cred = urllib.parse.quote(cfg["user"], safe="") + \
+                    (":" + urllib.parse.quote(cfg["password"], safe="") if cfg["password"] else "") + "@"
+            host = ip if ":" in ip else f"{ip}:554"
+            _, size, fps = next((o for o in OUTPUTS if o[0] == cfg.get("output")), OUTPUTS[0])
+            b = Bridge(f"rtsp://{cred}{host}/{cfg['path']}", fflags="nobuffer", vcam_fps=fps, out_size=size,
+                       log=log, output=output)
+        b.zoom, b.cx, b.cy = self.zoom, self.cx, self.cy
+        with self.bridge_lock:
+            if token != self.tokens[role] or self.closing:
+                return
+            old = self.bridge if role == "active" else self.trial
+            if role == "active":
+                self.bridge = b
+            else:
+                self.trial = b
+        if old:
+            old.stop()             # the same USB camera can be opened only once: let go first
+        if token == self.tokens[role] and not self.closing:
+            b.start()
+
+    def promote(self) -> None:
+        """The tested camera shows a real picture: it takes over the webcams now."""
+        with self.bridge_lock:
+            new, old = self.trial, self.bridge
+            self.trial = None
+            self.tokens["trial"] += 1
+            self.tokens["active"] += 1
+            if old:
+                old.set_output(False)
+            new.set_output(True)
+            self.bridge = new
+        spec, purpose = self.trial_spec, self.trial_purpose
+        self.trial_spec, self.trial_purpose = None, ""
+        self.active_spec, self.active_trusted, self.active_saved = spec, True, True
+        self.bad_since = 0.0
+        if old:
+            threading.Thread(target=old.stop, daemon=True).start()
+        log(f"now using {spec['source']} ({purpose})")
+        if purpose == "fallback":
+            self.on_fallback = True
+        elif purpose == "return":
+            self.on_fallback = False
+        else:
+            self.on_fallback = False
+            self.remember(spec)
+        self.show_cameras(self.cams)
+
+    def remember(self, spec: dict) -> None:
+        """Save a camera that really worked; the one it replaces becomes the fallback."""
+        prev = spec_of(self.cfg)
+        if not same_spec(prev, spec):
+            if prev:
+                self.cfg["fallback"] = prev
+            if spec["source"] == "usb":
+                self.cfg.update(source="usb", usb_name=spec["usb_name"], usb_path=spec["usb_path"])
+            else:
+                self.cfg["source"] = "wifi"
         if self.cfg.get("_fresh") and not self.cfg.get("autostart"):
             self.cfg["autostart"] = True          # first camera on a new PC: start with Windows too
             set_autostart(True)
             self.show_autostart()
         self.cfg["_fresh"] = False
         save_cfg(self.cfg)
-        self.show_cameras(self.cams)
-        self.start_usb()
 
-    def pick_wifi(self) -> None:
-        if not self.cfg.get("user") and not self.cfg.get("ip_manual"):
-            self.open_wifi()
-            return
-        self.cfg["source"] = "wifi"
-        save_cfg(self.cfg)
-        self.show_cameras(self.cams)
-        self.connect_wifi()
+    def trial_reason(self, t) -> str:
+        if self.wifi_msg and self.trial_spec and self.trial_spec["source"] == "wifi":
+            return self.wifi_msg
+        if t is None:
+            return "it did not start."
+        if t.black:
+            return "its picture stays black (something on the lens, or another program holds the camera)."
+        if t.problem == "unplugged":
+            return "it is not plugged in."
+        if t.problem == "blocked":
+            return "Windows' camera privacy settings block it."
+        if t.problem == "busy":
+            return "it gives no picture (another program may be using it)."
+        if t.state == "live" and not t.confirmed:
+            return "its picture is not usable yet."
+        return "it gave no picture."
 
-    def open_wifi(self) -> None:
-        WifiDialog(self)
-
-    # -------------------------------------------------------------- running a camera
-    def _new_bridge(self, source, **kw) -> None:
-        with self.bridge_lock:       # two quick clicks must never leave two engines running
-            old, self.bridge = self.bridge, None
-            if old:
-                old.stop()
-            if self.closing:
-                return
-            b = Bridge(source, log=log, **kw)
-            b.zoom, b.cx, b.cy = self.zoom, self.cx, self.cy
-            self.bridge = b
-            b.start()
-
-    def start_usb(self) -> None:
-        name, path = self.cfg.get("usb_name", ""), self.cfg.get("usb_path", "")
-        self.kind, self.want_live, self.err_since = "usb", True, 0.0
-        self.set_status(f'Starting "{name}" ...', ACCENT)
-        log(f"usb camera: {name}")
-        (size, fps) = USB_OUT
-        threading.Thread(target=self._new_bridge, args=({"name": name, "path": path},),
-                         kwargs=dict(vcam_fps=fps, out_size=size), daemon=True).start()
-
-    def connect_wifi(self) -> None:
-        if self.busy:
-            return
-        self.kind, self.want_live, self.busy = "wifi", True, True
-        hint = self.cfg.get("ip_manual") or self.cfg.get("ip", "")
-        self.set_status("Looking for the Wi-Fi camera ...", ACCENT)
-        threading.Thread(target=self._find_and_start, args=(self.cfg["user"], self.cfg["password"], hint),
-                         daemon=True).start()
-
-    def _find_and_start(self, user: str, pw: str, hint: str) -> None:
-        try:
-            if self.bridge and self.bridge.usb:      # switching from a USB camera: let it go now
-                with self.bridge_lock:
-                    old, self.bridge = self.bridge, None
-                    if old:
-                        old.stop()
-            ip, msg = find_camera(user, pw, hint, path=self.cfg["path"],
-                                  log=lambda m: self.root.after(0, self.set_status, m.capitalize(), ACCENT))
-            if not self.want_live or self.kind != "wifi":
-                return
-            if not ip:
-                log(f"find: {msg}")
-                self.root.after(0, self.set_status, msg, BAD)
-                self.err_since = time.time()
-                return
-            self.cfg["ip"] = ip
-            save_cfg(self.cfg)
-            cred = ""
-            if user:
-                cred = urllib.parse.quote(user, safe="") + (":" + urllib.parse.quote(pw, safe="") if pw else "") + "@"
-            host = ip if ":" in ip else f"{ip}:554"
-            url = f"rtsp://{cred}{host}/{self.cfg['path']}"
-            _, size, fps = next((o for o in OUTPUTS if o[0] == self.cfg.get("output")), OUTPUTS[0])
-            self._new_bridge(url, fflags="nobuffer", vcam_fps=fps, out_size=size)
-            self.err_since = 0.0
-            log(f"connecting to {ip} /{self.cfg['path']}")
-        finally:
-            self.busy = False
+    def manage(self) -> None:
+        """4 times a second: take over from a tested camera, give up on it, or fall
+        back to the camera that worked before when the current one stays dead."""
+        now = time.perf_counter()
+        b, t = self.bridge, self.trial
+        if b is not None:
+            working = b.state == "live" and now - b.last_frame_t < 3 and (not b.black or self.active_trusted)
+            self.bad_since = 0.0 if working else (self.bad_since or now)
+            if b.confirmed and not self.active_saved:
+                self.active_saved = self.active_trusted = True
+                self.remember(self.active_spec)
+        if t is not None and t.confirmed:
+            self.promote()
+        elif self.trial_spec and self.trial_purpose in ("pick", "fallback") and \
+                now - self.trial_started > TRIAL_SECS:
+            reason, spec, purpose = self.trial_reason(t), self.trial_spec, self.trial_purpose
+            self.cancel_trial()
+            log(f"try of {spec['source']} failed: {reason}")
+            if purpose == "pick":
+                still = f" Still using {spec_label(self.active_spec)}." if self.bridge else ""
+                self.notice = (f"Could not switch to {spec_label(spec)}: {reason}{still}", BAD, now + NOTICE_SECS)
+            else:
+                self.next_fallback = now + FALLBACK_RETRY
+            self.show_cameras(self.cams)
+        fb, pref = self.cfg.get("fallback"), spec_of(self.cfg)
+        if b is None and self.active_spec and not self.bad_since:
+            self.bad_since = now
+        if self.active_spec and not self.trial_spec and not self.on_fallback and fb and \
+                not same_spec(fb, self.active_spec) and self.bad_since and \
+                now - self.bad_since > FALLBACK_AFTER and now >= self.next_fallback:
+            self.start_trial(fb, "fallback")
+        if self.on_fallback and not self.trial_spec and pref and not same_spec(pref, self.active_spec):
+            self.start_trial(pref, "return")       # keep looking for the camera that was chosen
 
     # -------------------------------------------------------------- zoom and position
     def aspect(self) -> float:
@@ -711,8 +973,9 @@ class App:
         cy = self.cy if cy is None else cy
         w, h = self.bridge.src_size if self.bridge else (0, 0)
         self.cx, self.cy = clamp_centre(w, h, self.aspect(), self.zoom, cx, cy)
-        if self.bridge:
-            self.bridge.zoom, self.bridge.cx, self.bridge.cy = self.zoom, self.cx, self.cy
+        for b in (self.bridge, self.trial):
+            if b:
+                b.zoom, b.cx, b.cy = self.zoom, self.cx, self.cy
         self.cfg.update(zoom_level=self.zoom, cx=round(self.cx, 4), cy=round(self.cy, 4))
         save_cfg(self.cfg)
         self.show_view()
@@ -761,15 +1024,15 @@ class App:
         r = install_vcam_for_user()
         log(f"vcam install for user: {r}")
         if r == "ok" and vcam_installed():
-            self.set_status('Installed "OBS Virtual Camera" for this Windows user only. Press the driver '
-                            "button below so every app can use the webcam.", OK)
+            self.notice = ('Installed "OBS Virtual Camera" for this Windows user only. Press the driver '
+                           "button below so every app can use the webcam.", OK, time.perf_counter() + NOTICE_SECS)
         else:
-            self.set_status(f"Could not install the virtual camera ({r}). Install OBS Studio once, "
-                            "then open this app again.", BAD)
+            self.notice = (f"Could not install the virtual camera ({r}). Install OBS Studio once, "
+                           "then open this app again.", BAD, time.perf_counter() + NOTICE_SECS)
 
     def install_machine_wide(self, first_time: bool = False) -> None:
-        self.set_status("Installing the webcam driver for all apps. Answer Yes in the Windows prompt "
-                        "(it may need a normal mouse).", ACCENT)
+        self.notice = ("Installing the webcam driver for all apps. Answer Yes in the Windows prompt "
+                       "(it may need a normal mouse).", ACCENT, time.perf_counter() + 120)
         self.b_drv.config(state="disabled")
 
         def work():
@@ -781,24 +1044,21 @@ class App:
             self.b_drv.config(state="normal")
             if r == "ok":
                 self.b_drv.pack_forget()
-                self.set_status(f'Webcam driver installed for all apps. Restart your webcam app and pick '
-                                f'"{CAM_NAME}".', OK)
-                if self.bridge:          # attach the new camera
-                    self.cam_key = None
-                    if self.kind == "usb":
-                        self.start_usb()
-                    elif self.kind == "wifi":
-                        self.connect_wifi()
+                self.notice = (f'Webcam driver installed for all apps. Restart your webcam app and pick '
+                               f'"{CAM_NAME}".', OK, time.perf_counter() + NOTICE_SECS)
+                if self.active_spec:      # attach the new camera
+                    self.start_active(self.active_spec, trusted=self.active_trusted)
             elif first_time:
+                self.notice = ("", MUTED, 0.0)
                 self.offer_vcam_install()
                 self.b_drv.pack(anchor="w", pady=4)
             else:
-                self.set_status(f"The driver install did not finish: {r}.", BAD)
+                self.notice = (f"The driver install did not finish: {r}.", BAD, time.perf_counter() + NOTICE_SECS)
                 self.b_drv.pack(anchor="w", pady=4)
         threading.Thread(target=work, daemon=True).start()
 
     def save_report(self) -> None:
-        self.set_status("Writing the report ...", ACCENT)
+        self.notice = ("Writing the report ...", ACCENT, time.perf_counter() + 10)
         threading.Thread(target=self._write_report, daemon=True).start()
 
     def _write_report(self) -> None:
@@ -808,18 +1068,35 @@ class App:
             with open(path, "w", encoding="utf-8") as f:
                 f.write(text)
             log("report saved")
-            self.root.after(0, self.set_status, "Report saved on the Desktop: IPCamWebcam-report.txt\n"
-                                                "Send that file to whoever helps you with the camera.", OK)
+            self.notice = ("Report saved on the Desktop: IPCamWebcam-report.txt\n"
+                           "Send that file to whoever helps you with the camera.", OK,
+                           time.perf_counter() + NOTICE_SECS)
             subprocess.Popen(["explorer", "/select,", path])
         except Exception as e:
             log(f"report failed: {e}")
-            self.root.after(0, self.set_status, f"Could not save the report: {e}", BAD)
+            self.notice = (f"Could not save the report: {e}", BAD, time.perf_counter() + NOTICE_SECS)
+
+    @staticmethod
+    def engine_lines(title: str, b) -> list[str]:
+        if b is None:
+            return [f"{title}: none"]
+        kind = "usb" if b.usb else "wifi"
+        L = [f"{title}: {kind}  state={b.state}  problem={b.problem or '-'}  confirmed={b.confirmed}  "
+             f"black={b.black}  output={b.output}",
+             f"  camera sends {b.src_size[0]}x{b.src_size[1]}  mode={mode_label(b.mode) if b.usb else '-'}  "
+             f"measured {b.fps:.1f} fps (at start {b.probe_fps:.1f})  webcam gets {b.size[0]}x{b.size[1]}  "
+             f"frames={b.frames}  zoom/resize/send {b.proc_ms:.1f} ms",
+             f"  OBS camera={'on' if b.cam is not None else 'off'}  "
+             f"IPCam Webcam opened by an app={bool(b.w11 and b.w11.attached)}"]
+        if b.usb:     # the engine's own notes: modes tried, problems (no addresses in them)
+            L += ["  " + h for h in b.history]
+        return L
 
     def report_text(self) -> str:
-        cfg, b = self.cfg, self.bridge
+        """A fixed list of fields only: no camera address, stream path, login or raw log."""
+        cfg = self.cfg
         L = [f"{APP} {VERSION} - report written {time.strftime('%Y-%m-%d %H:%M:%S')}", ""]
         L.append(f"Windows: {windows_version()}")
-        L.append(f"App folder: {'installed copy' if getattr(sys, 'frozen', False) else 'source'}")
         L.append(f'Windows 11 camera "{win11cam.NAME}": supported={win11cam.supported()} '
                  f"installed={win11cam.installed()}")
         L.append(f"OBS Virtual Camera driver: whole PC={vcam_machine_wide()} any={vcam_installed()}")
@@ -828,42 +1105,33 @@ class App:
         L.append(f"Start with Windows: setting={cfg.get('autostart')} registered={bool(auto)} "
                  f"same copy={bool(auto) and (sys.executable.lower() in auto.lower())}")
         L.append("")
-        L.append(f"Source: {cfg.get('source') or 'none picked'}")
-        if cfg.get("source") == "usb":
-            L.append(f"USB camera: {cfg.get('usb_name')}  [{cfg.get('usb_path')}]")
-        if cfg.get("source") == "wifi":
-            L.append(f"Wi-Fi camera: address={cfg.get('ip_manual') or 'auto'} found={cfg.get('ip')} "
-                     f"path={cfg.get('path')} picture={cfg.get('output')}")
+
+        def spec_line(spec) -> str:
+            if not spec:
+                return "none"
+            if spec["source"] == "wifi":
+                return "Wi-Fi camera"
+            return f"USB camera {spec['usb_name']} ({vidpid(spec['usb_path']) or 'no USB id'})"
+        L.append(f"Remembered camera: {spec_line(spec_of(cfg))}")
+        L.append(f"Fallback camera: {spec_line(cfg.get('fallback'))}")
+        L.append(f"Feeding the webcams now: {spec_line(self.active_spec)}  (on fallback: {self.on_fallback})")
+        L.append(f"Being tried: {spec_line(self.trial_spec)}  ({self.trial_purpose or '-'})")
         L.append(f"Zoom {self.zoom:g}x, centre x={self.cx:.3f} y={self.cy:.3f}")
         L.append("")
         L.append("Cameras on this PC (DirectShow order):")
-        want = cfg.get("usb_path") or cfg.get("usb_name") if cfg.get("source") == "usb" else None
+        pref = spec_of(cfg)
+        want = (pref.get("usb_path") or pref.get("usb_name")) if pref and pref["source"] == "usb" else None
         cams = camera_list.list_cameras(modes_for=want)
         for c in cams:
-            L.append(f"  {c['index']}: {c['name']}  {'(virtual)' if c['virtual'] else ''}  [{c['path']}]")
+            L.append(f"  {c['index']}: {c['name']}  {'(virtual)' if c['virtual'] else '(' + (vidpid(c['path']) or 'no USB id') + ')'}")
             if c["modes"]:
                 L.append("     modes: " + ", ".join(f"{w}x{h}@{f:g} {k}" for w, h, f, k in c["modes"]))
-                L.append(f"     best at 30 fps: {camera_list.best_mode(c['modes'])}")
+                L.append(f"     best at 30 fps: {mode_label(camera_list.best_mode(c['modes']))}")
         if not cams:
             L.append("  (none)")
         L.append("")
-        if b:
-            L.append(f"Engine: kind={self.kind} state={b.state} problem={b.problem or '-'} error={b.error or '-'}")
-            L.append(f"  camera sends {b.src_size[0]}x{b.src_size[1]}, asked for {b.mode}, "
-                     f"webcam gets {b.size[0]}x{b.size[1]} at {b.fps:.1f} fps, {b.frames} frames, "
-                     f"zoom/resize/send {b.proc_ms:.1f} ms")
-            L.append(f"  an app has opened {win11cam.NAME} since start={bool(b.w11 and b.w11.attached)} "
-                     f"OBS camera={'on' if b.cam is not None else 'off'} {b.obs_error}")
-            L += ["  " + h for h in b.history]
-        else:
-            L.append("Engine: not running")
-        L.append("")
-        L.append("Last lines of the log:")
-        try:
-            with open(LOG, encoding="utf-8", errors="replace") as f:
-                L += ["  " + x.rstrip() for x in f.readlines()[-80:]]
-        except OSError:
-            L.append("  (no log)")
+        L += self.engine_lines("Engine", self.bridge)
+        L += self.engine_lines("Engine being tried", self.trial)
         text = "\n".join(L) + "\n"
         # no names: the Windows user, the camera login
         for secret in {os.environ.get("USERNAME", ""), cfg.get("user", ""), cfg.get("password", ""),
@@ -873,18 +1141,41 @@ class App:
         return text
 
     def quit(self) -> None:
+        """Closes at once; cameras are let go in the background (never a frozen window)."""
+        if self.closing:
+            return
         self.closing = True
-        self.want_live = False
+        self.cam_box["stop"].set()
+        try:
+            self.root.withdraw()
+        except tk.TclError:
+            pass
         with self.bridge_lock:
-            if self.bridge:
-                self.bridge.stop()
-        self.root.destroy()
+            engines = [x for x in (self.bridge, self.trial) if x]
+            self.tokens["active"] += 1
+            self.tokens["trial"] += 1
+        stopper = threading.Thread(target=lambda: [x.stop() for x in engines], daemon=True)
+        stopper.start()
+        deadline = time.perf_counter() + 4
 
-    # -------------------------------------------------------------- 4 to 15 times a second
+        def wait():
+            if stopper.is_alive() and time.perf_counter() < deadline:
+                self.root.after(100, wait)
+            else:
+                if self.tick_id:
+                    self.root.after_cancel(self.tick_id)
+                self.root.destroy()
+        wait()
+
+    # -------------------------------------------------------------- 15 times a second
     def problem_text(self, b: Bridge) -> tuple[str, str]:
-        name = self.cfg.get("usb_name", "the camera")
+        spec = self.active_spec or {}
+        name = spec.get("usb_name", "the camera")
         p = b.problem
         if p == "unplugged":
+            if camera_list.same_name_elsewhere(self.cams, spec.get("usb_path", ""), name):
+                return (f'"{name}" is not plugged in where it was. If you moved it to another USB port, '
+                        "press its button on the right once.", BAD)
             return (f'"{name}" is not plugged in. Plug it in (or try another USB port). '
                     "It connects by itself.", BAD)
         if p == "blocked":
@@ -898,52 +1189,80 @@ class App:
             return f'"{name}" stopped sending pictures. Unplug it and plug it back in.', BAD
         return f"Problem: {b.error}  (trying again)", BAD
 
-    def tick(self) -> None:
+    def status_text(self) -> tuple[str, str, bool]:
+        """(text, colour, show the privacy button)"""
+        now = time.perf_counter()
         b = self.bridge
-        show_privacy = False
-        if b and self.want_live:
-            if b.state == "live":
-                self.err_since = 0.0
-                where = f"from {self.cfg.get('ip')}" if self.kind == "wifi" else \
-                    f"camera {b.src_size[0]}x{b.src_size[1]}"
-                self.set_status(f"LIVE   {b.fps:4.1f} fps   {where}\n"
-                                f'In your webcam app, pick the camera "{CAM_NAME}".', OK)
-            elif self.kind == "usb" and b.state == "error":
-                text, color = self.problem_text(b)
-                show_privacy = b.problem == "blocked"
-                self.set_status(text, color)
-            elif self.kind == "wifi" and b.state == "error":
-                msg = b.error
-                if "could not be started" in msg or "in use" in msg:
-                    msg = "OBS's own Virtual Camera is running. Stop it in OBS (or close OBS)."
-                self.set_status(f"Problem: {msg}  (trying again)", BAD)
-                self.err_since = self.err_since or time.time()
-            elif self.kind == "wifi":
-                self.set_status(f"Connecting to {self.cfg.get('ip')} ... {b.error}", ACCENT)
-                self.err_since = self.err_since or time.time()
-            else:
-                self.set_status(f'Starting "{self.cfg.get("usb_name")}" ...', ACCENT)
-            if b._last is not None and b.state == "live" and self.root.state() != "iconic":
-                import cv2
-                small = cv2.resize(b._last, (PREV_W, PREV_H), interpolation=cv2.INTER_AREA)
-                ok, ppm = cv2.imencode(".ppm", small)
-                if ok:
-                    self.photo = tk.PhotoImage(data=ppm.tobytes(), format="PPM")
-                    self.preview.config(image=self.photo, text="")
-            elif self.photo is not None:
-                self.photo = None
-                self.preview.config(image="", text="No picture right now")
-        # Wi-Fi camera got a new address (router restarted)? search again after 15 s of trouble
-        if self.kind == "wifi" and self.want_live and self.err_since and time.time() - self.err_since > 15 \
-                and not self.busy and "OBS" not in self.status.cget("text"):
-            log("no picture for 15 s, searching for the Wi-Fi camera again")
-            self.err_since = 0.0
-            self.connect_wifi()
+        if self.notice[0] and now < self.notice[2]:
+            return self.notice[0], self.notice[1], False
+        if self.trial_spec and self.trial_purpose == "pick":
+            return (f"Trying {spec_label(self.trial_spec)} ... The picture stays on "
+                    f"{spec_label(self.active_spec)} until the new camera works.", ACCENT, False)
+        if b is None:
+            if self.active_spec and self.active_spec["source"] == "wifi":
+                if self.wifi_msg:
+                    return self.wifi_msg, BAD, False
+                return "Looking for the Wi-Fi camera ...", ACCENT, False
+            return ("Pick your camera on the right." if not self.first_list else "Looking for cameras ...",
+                    ACCENT, False)
+        extra = ""
+        if self.on_fallback:
+            extra = f"\n{spec_label(spec_of(self.cfg))} gives no picture, so {spec_label(self.active_spec)} is used for now."
+        if b.state == "live" and b.black:
+            return ("The picture is black. If the room is dark, turn on a light. Otherwise check that nothing "
+                    "covers the lens and that no other program is using the camera." + extra, ACCENT, False)
+        if b.state == "live":
+            where = f"from {self.cfg.get('ip')}" if not b.usb else f"camera {b.src_size[0]}x{b.src_size[1]}"
+            slow = ""
+            if b.fps and b.fps < 24 and b.frames > 60:
+                slow = f"\nThe camera sends only {b.fps:.0f} pictures a second. More light usually helps."
+            return (f"LIVE   {b.fps:4.1f} fps   {where}\n"
+                    f'In your webcam app, pick the camera "{CAM_NAME}".' + slow + extra, OK, False)
+        if b.usb and b.state == "error":
+            text, color = self.problem_text(b)
+            return text + extra, color, b.problem == "blocked"
+        if not b.usb and b.state == "error":
+            msg = b.error
+            if "could not be started" in msg or "in use" in msg:
+                msg = "OBS's own Virtual Camera is running. Stop it in OBS (or close OBS)."
+            return f"Problem: {msg}  (trying again)" + extra, BAD, False
+        if not b.usb:
+            return f"Connecting to the Wi-Fi camera ... {b.error}", ACCENT, False
+        return f"Starting {spec_label(self.active_spec)} ...", ACCENT, False
+
+    def tick(self) -> None:
+        if self.closing:
+            return
+        cams, self.cam_box["cams"] = self.cam_box["cams"], None
+        if cams is not None:
+            self.show_cameras(cams)
+        now = time.perf_counter()
+        if now - self.last_manage > 0.25:
+            self.last_manage = now
+            self.manage()
+            # Wi-Fi camera got a new address (router restarted)? search again every 15 s of trouble
+            if self.active_spec and self.active_spec["source"] == "wifi" and self.bad_since and \
+                    now - self.bad_since > 15 and now - self.last_wifi_search > 15 and not self.trial_spec:
+                log("no picture for 15 s, searching for the Wi-Fi camera again")
+                self.last_wifi_search = now
+                self._launch(self.active_spec, "active")
+        text, color, show_privacy = self.status_text()
+        self.set_status(text, color)
+        b = self.bridge
+        if b is not None and b._last is not None and b.state == "live" and self.root.state() != "iconic":
+            import cv2
+            ok, ppm = cv2.imencode(".ppm", preview_frame(cv2, b._last))
+            if ok:
+                self.photo = tk.PhotoImage(data=ppm.tobytes(), format="PPM")
+                self.preview.config(image=self.photo, text="")
+        elif (b is None or b.state != "live") and self.photo is not None:
+            self.photo = None
+            self.preview.config(image="", text="No picture right now")
         if show_privacy and not self.b_privacy.winfo_ismapped():
             self.b_privacy.pack(anchor="w", pady=4)
         elif not show_privacy and self.b_privacy.winfo_ismapped():
             self.b_privacy.pack_forget()
-        self.root.after(66, self.tick)
+        self.tick_id = self.root.after(66, self.tick)
 
 
 def other_copies() -> list[int]:
@@ -1003,9 +1322,10 @@ def main() -> None:
         pass
     log(f"start {VERSION}" + (" (autostart)" if autostart else ""))
     root = tk.Tk()
-    App(root, autostart)
+    app = App(root, autostart)  # noqa: F841  (kept alive until the end)
     root.mainloop()
     lock.close()
+    os._exit(0)     # cameras are already let go; never wait for a stuck camera thread
 
 
 if __name__ == "__main__":

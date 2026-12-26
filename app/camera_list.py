@@ -8,7 +8,6 @@ offered as a source: reading our own output back would loop.
 from __future__ import annotations
 
 import ctypes
-import re
 import uuid
 from ctypes import POINTER, byref, c_int, c_long, c_ubyte, c_ulong, c_ushort, c_void_p, c_wchar_p
 
@@ -258,26 +257,23 @@ def best_mode(modes, max_w: int = 1920, max_h: int = 1080, min_fps: float = 29.0
     return min(ok, key=lambda m: (-m[2], -m[0] * m[1], PREFERRED.get(m[3], 3)))
 
 
-def _vidpid(path: str) -> str:
-    m = re.search(r"vid_[0-9a-f]{4}&pid_[0-9a-f]{4}", path.lower())
-    return m.group(0) if m else ""
-
-
 def find(cams: list[dict], path: str, name: str) -> dict | None:
-    """The saved camera in a fresh list: by device path first; if that changed (another
-    USB port), by name, but only when that is not ambiguous (two cameras of one model)."""
-    for c in cams:
-        if path and c["path"].lower() == path.lower():
-            return c
+    """The saved camera in a fresh list, by its device path only: never another
+    device by itself, even one with the same name (two cameras of one model, or the
+    same camera in another USB port: the user presses its button once). Without a
+    saved path (virtual test cameras), by a name that only one camera has."""
+    if path:
+        for c in cams:
+            if c["path"].lower() == path.lower():
+                return c
+        return None
     named = [c for c in cams if name and c["name"] == name]
-    real = [c for c in named if not c["virtual"]]
-    vp = _vidpid(path)
-    if len(real) == 1:     # same name; refuse a different model that shares a generic name
-        return real[0] if not (vp and _vidpid(real[0]["path"]) and _vidpid(real[0]["path"]) != vp) else None
-    if len(real) > 1:
-        same = [c for c in real if vp and _vidpid(c["path"]) == vp]
-        return same[0] if len(same) == 1 else None
-    return named[0] if len(named) == 1 else None     # a virtual camera picked on purpose (tests)
+    return named[0] if len(named) == 1 else None
+
+
+def same_name_elsewhere(cams: list[dict], path: str, name: str) -> bool:
+    """A camera with the saved name is plugged in, but not the saved device."""
+    return find(cams, path, name) is None and any(c["name"] == name and not c["virtual"] for c in cams)
 
 
 CONSENT = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam"

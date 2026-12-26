@@ -51,7 +51,10 @@ def installed() -> bool:
                             0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as k:
             dll = winreg.QueryValueEx(k, "")[0]
         res = os.path.join(os.path.dirname(dll), "vcam_result.txt")
-        return os.path.exists(dll) and open(res, encoding="ascii", errors="ignore").read().startswith("install 0x00000000")
+        if not os.path.exists(dll):
+            return False
+        with open(res, encoding="ascii", errors="ignore") as f:
+            return f.read().startswith("install 0x00000000")
     except OSError:
         return False
 

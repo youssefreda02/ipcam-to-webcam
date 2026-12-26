@@ -59,14 +59,14 @@ The virtual camera itself adds very little. These are medians from writing numbe
 ## Use it
 
 1. Download the zip from [Releases](../../releases), unzip it anywhere, and run `IPCamWebcam.exe`. Windows may say "Windows protected your PC" because the program isn't signed: press **More info**, then **Run anyway**.
-2. **Camera:** press the button with your camera's name. Only real cameras are listed, never virtual ones. If there is just one camera, it is picked for you. For a Wi-Fi / IP camera, press **Wi-Fi / network camera** instead (see below).
+2. **Camera:** press the button with your camera's name. Only real cameras are listed, never virtual ones. If there is just one camera, it is picked for you. For a Wi-Fi / IP camera, press **Wi-Fi / network camera** instead (see below). While the camera you used before still gives a picture, the new one is tested first: it takes over, and is remembered, only once it shows a real picture. If it doesn't, the app says why and stays on the old one.
 3. **Zoom:** press **+** and **−** (1x to 4x). The preview on the left shows exactly what apps get.
 4. **Move the picture:** **Up**, **Down**, **Left** and **Right** move the zoomed area by a fifth of the picture; **Centre** goes back to the middle.
 5. In your webcam app, choose **"IPCam Webcam"**, not the camera itself: a USB camera can usually be opened by only one program at a time, and this app needs it. On Windows 10, choose **"OBS Virtual Camera"**.
 
-All buttons are large and every choice is remembered (camera, zoom, position). **Start with Windows** is switched on with the first camera on a new PC; the app then starts minimized and connects by itself. The window is built to work with few, large clicks.
+All buttons are large and every choice is remembered (camera, zoom, position). If the remembered camera gives no picture for 20 seconds (unplugged, or held by another program after a restart), the app switches to the camera used before it and goes back as soon as the remembered one works again. A dark picture is no reason to switch: in a dark room the app asks for more light instead. **Start with Windows** is switched on with the first camera on a new PC; the app then starts minimized and connects by itself. The window is built to work with few, large clicks.
 
-**When something is wrong** the app says so in plain words and keeps trying by itself: camera unplugged, camera busy in another program, camera blocked in Windows' privacy settings (with a button that opens them), or no camera found. **Save report** writes `IPCamWebcam-report.txt` to the Desktop: Windows version, cameras and their modes, the modes tried, errors and frame rate. It contains no pictures, and the Windows user name and camera login are removed.
+**When something is wrong** the app says so in plain words and keeps trying by itself: camera unplugged, camera busy in another program, camera blocked in Windows' privacy settings (with a button that opens them), a black picture, a low frame rate, or no camera found. A camera mode only counts once real frames arrive; otherwise the app tries the next one down (smaller sizes, then 640x480, then the camera's own default). **Save report** writes `IPCamWebcam-report.txt` to the Desktop with a fixed list of fields: Windows version, drivers, cameras and their modes, the modes tried, errors and frame rates. It has no pictures, no camera address or stream path, no login and no log.
 
 **Wi-Fi / IP camera:** press **Wi-Fi / network camera** and fill in:
 - the camera's RTSP user name and password (on Tapo, the **Camera Account** under Advanced Settings in the Tapo app, not the cloud login);
@@ -83,7 +83,7 @@ Closing the window only minimizes it. **Quit** stops it. Don't start OBS's own V
 
 - **Windows only (64-bit).**
 - **Tested Wi-Fi camera:** only the TP-Link Tapo C200 (hardware 5, firmware 1.5.7). The Hikvision, Dahua/Amcrest/Imou and Reolink presets use the vendors' published RTSP paths but are untested.
-- **USB cameras** are read through DirectShow. The USB path was tested with virtual test cameras, including unplugging, a busy camera and blocked privacy settings (simulated).
+- **USB cameras** are read through DirectShow. The USB path was tested with virtual test cameras, including unplugging, a busy camera and blocked privacy settings (simulated), and by `tests/test_usb_camera.py` (`python -m unittest discover -s tests`), which uses fake cameras. Not yet tested with a real external USB webcam.
 - **The camera sets the floor.** The C200 is fixed at 15 fps, which ONVIF confirms and which can't be changed. A 30 fps USB webcam is quicker.
 - **Windows 10:** "IPCam Webcam" needs Windows 11, because the virtual camera API arrived in build 22000. On Windows 10 only "OBS Virtual Camera" is available, and apps that only use Media Foundation won't list it.
 - **IPCam Webcam size:** fixed at 640x480 at 30 fps for now. The zoom is cut from the camera's full picture first, so up to about 2x on a 1080p camera loses no detail.
