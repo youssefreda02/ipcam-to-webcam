@@ -1,18 +1,32 @@
 # IPCam to Webcam
 
-Use a Wi-Fi / IP camera (RTSP) as a **low-delay webcam on Windows**, with about **0.2 s** of delay instead of the 1–2 s you get by routing it through OBS or VLC.
+Use a **USB webcam** or a **Wi-Fi / IP camera (RTSP)** as a **zoomable, low-delay webcam on Windows**.
+
+- **USB webcam:** pick it from a list, zoom in up to 4x and move the zoomed area left, right, up and down. Every app then gets the zoomed picture from "IPCam Webcam". The camera is opened at its sharpest mode that still runs at 30 fps, so the zoom stays sharp. The app adds about 20–45 ms.
+- **Wi-Fi / IP camera:** about **0.2 s** of delay, instead of the 1–2 s you get by routing it through OBS or VLC.
 
 On Windows 11 the picture goes into **"IPCam Webcam"**, a virtual camera of the kind Windows itself creates for phones used as webcams. Every app sees it like a USB webcam, whether it uses Media Foundation or DirectShow, as a 32-bit or a 64-bit program. The picture also goes into **"OBS Virtual Camera"**, the older DirectShow-only kind, which is the one available on Windows 10. OBS itself does not need to run, or even be installed: the app brings both drivers with it.
 
-Why both: some programs list cameras through DirectShow but open them through Media Foundation, which cannot see the OBS camera. In that case, picking "OBS Virtual Camera" opens another device instead and shows a black picture. That happened with a head-tracking mouse. "IPCam Webcam" shows up in both lists, so the trap goes away.
-
-It was built to give a head-tracking mouse a wireless camera, where every 100 ms of lag is felt.
+Why both: some programs list cameras through DirectShow but open them through Media Foundation, which cannot see the OBS camera. In that case, picking "OBS Virtual Camera" opens another device instead and shows a black picture. "IPCam Webcam" shows up in both lists, so the trap goes away.
 
 ![Screen vs. camera, measured](docs/measurement.jpg)
 
 *Left: what the screen showed at that moment. Right: the frame the app had received from the camera at the same moment. The screen read 14.0 and the camera frame 13.8, a 224 ms delay in this frame.*
 
 ## Measured delay
+
+### USB webcam
+
+Measured with `tools/usb_latency_test.py`, without a real camera: a test picture carrying a time code goes into "OBS Virtual Camera", the app reads that as its USB camera, and a reader decodes the time code from "IPCam Webcam". Medians of about 300 frames per run, on a laptop that was busy with other work:
+
+| Step | Median |
+|---|---|
+| Zoom, resize and hand-over to both virtual cameras | 3–4 ms |
+| From the app receiving a frame to an app reading it from "IPCam Webcam" | 18–44 ms |
+
+Most of the second number is the virtual camera picking up frames on its own 30 fps clock, so it varies from run to run between about half a frame and one frame.
+
+### Wi-Fi / IP camera
 
 Measured with `tools/latency_test.py` on a TP-Link Tapo C200 over Wi-Fi. The delay runs from the screen changing to the frame being ready in the app, as the median of 150–230 frames per run:
 
@@ -44,28 +58,35 @@ The virtual camera itself adds very little. These are medians from writing numbe
 
 ## Use it
 
-1. Download the zip from [Releases](../../releases), unzip it anywhere, and run `IPCamWebcam.exe`.
-2. Enter the camera's RTSP user name and password. On Tapo, that's the **Camera Account** under Advanced Settings in the Tapo app, not the cloud login.
-3. Pick the **camera type**, or choose "Other" and type the stream path. Sub streams have the least delay.
-4. Pick the **Webcam picture**:
-   - **640x480 at 30 fps** is the default and the most compatible, since older webcam programs expect it. The centre of the camera picture is cropped to 4:3, which keeps faces large.
-   - **Camera's own size at 60 fps** has the lowest delay (the 225 ms above), for apps that accept it.
-5. Optionally, set **Zoom** (1x to 3x). It enlarges the middle of the picture and changes live. Use the HD (main) stream for 2x and above so the zoomed picture stays sharp. To aim, turn the camera itself; on Tapo, use pan/tilt in the Tapo app.
-6. Leave the address on **auto** and press **Connect**. The app scans the local network for the camera in about a second.
-7. In your webcam app, choose **"IPCam Webcam"**. On Windows 10, choose **"OBS Virtual Camera"**.
-8. Optionally, tick **Start with Windows**. The app then starts minimized, reconnects on its own, and searches again if the camera's address changes.
+1. Download the zip from [Releases](../../releases), unzip it anywhere, and run `IPCamWebcam.exe`. Windows may say "Windows protected your PC" because the program isn't signed: press **More info**, then **Run anyway**.
+2. **Camera:** press the button with your camera's name. Only real cameras are listed, never virtual ones. If there is just one camera, it is picked for you. For a Wi-Fi / IP camera, press **Wi-Fi / network camera** instead (see below).
+3. **Zoom:** press **+** and **−** (1x to 4x). The preview on the left shows exactly what apps get.
+4. **Move the picture:** **Up**, **Down**, **Left** and **Right** move the zoomed area by a fifth of the picture; **Centre** goes back to the middle.
+5. In your webcam app, choose **"IPCam Webcam"**, not the camera itself: a USB camera can usually be opened by only one program at a time, and this app needs it. On Windows 10, choose **"OBS Virtual Camera"**.
 
-On the first run the app installs both camera drivers for the whole PC, the same way OBS Studio's installer does, and creates "IPCam Webcam". Windows asks once for admin approval. If you already used an older version, press **Install the camera driver for all apps** once to add "IPCam Webcam". When the app isn't sending, "IPCam Webcam" shows a dark grey picture with a moving light band. On a PC where a head mouse is the only input, someone may need to click **Yes** with a normal mouse, because the Windows admin prompt usually ignores clicks from other programs. If you say No, the driver is installed for your Windows user only. That's enough for normal programs, but **programs that run as administrator can list the camera without being able to open it** (they fail with "Unable to BindToObject"). The **Install the camera driver for all apps** button fixes that later. The driver files go to `%ProgramData%\IPCamWebcam\vcam`. If OBS Studio is installed, its own driver is used instead.
+All buttons are large and every choice is remembered (camera, zoom, position). **Start with Windows** is switched on with the first camera on a new PC; the app then starts minimized and connects by itself. The window is built to work with few, large clicks.
+
+**When something is wrong** the app says so in plain words and keeps trying by itself: camera unplugged, camera busy in another program, camera blocked in Windows' privacy settings (with a button that opens them), or no camera found. **Save report** writes `IPCamWebcam-report.txt` to the Desktop: Windows version, cameras and their modes, the modes tried, errors and frame rate. It contains no pictures, and the Windows user name and camera login are removed.
+
+**Wi-Fi / IP camera:** press **Wi-Fi / network camera** and fill in:
+- the camera's RTSP user name and password (on Tapo, the **Camera Account** under Advanced Settings in the Tapo app, not the cloud login);
+- the **camera type**, or "Other" and the stream path (sub streams have the least delay);
+- the **Webcam picture**: **640x480 at 30 fps** is the default and the most compatible, and **Camera's own size at 60 fps** has the lowest delay (the 225 ms above), for apps that accept it.
+
+Leave the address on **auto** and press **Connect**: the app scans the local network for the camera in about a second, and searches again if its address changes. Zoom and move work the same way; use the HD (main) stream for 2x and above so the zoomed picture stays sharp.
+
+On the first run the app installs both camera drivers for the whole PC, the same way OBS Studio's installer does, and creates "IPCam Webcam". Windows asks once for admin approval; if "IPCam Webcam" is already there from version 0.2, it doesn't ask. When the app isn't sending, "IPCam Webcam" shows a dark grey picture with a moving light band. If the PC has no normal mouse, someone may need to click **Yes** with one, because the Windows admin prompt usually ignores clicks from other programs. If you say No, the driver is installed for your Windows user only. That's enough for normal programs, but **programs that run as administrator can list the camera without being able to open it** (they fail with "Unable to BindToObject"). The **Install the camera driver for all apps** button fixes that later. The driver files go to `%ProgramData%\IPCamWebcam\vcam`. If OBS Studio is installed, its own driver is used instead.
 
 Closing the window only minimizes it. **Quit** stops it. Don't start OBS's own Virtual Camera while the app is running, because they share the same device. The password is stored encrypted for your Windows user (DPAPI) in `%APPDATA%\IPCamWebcam`.
 
 ## Limits
 
 - **Windows only (64-bit).**
-- **Tested camera:** only the TP-Link Tapo C200 (hardware 5, firmware 1.5.7). The Hikvision, Dahua/Amcrest/Imou and Reolink presets use the vendors' published RTSP paths but are untested.
-- **The camera sets the floor.** The C200 is fixed at 15 fps, which ONVIF confirms and which can't be changed. A 30 fps USB webcam will still be quicker.
+- **Tested Wi-Fi camera:** only the TP-Link Tapo C200 (hardware 5, firmware 1.5.7). The Hikvision, Dahua/Amcrest/Imou and Reolink presets use the vendors' published RTSP paths but are untested.
+- **USB cameras** are read through DirectShow. The USB path was tested with virtual test cameras, including unplugging, a busy camera and blocked privacy settings (simulated).
+- **The camera sets the floor.** The C200 is fixed at 15 fps, which ONVIF confirms and which can't be changed. A 30 fps USB webcam is quicker.
 - **Windows 10:** "IPCam Webcam" needs Windows 11, because the virtual camera API arrived in build 22000. On Windows 10 only "OBS Virtual Camera" is available, and apps that only use Media Foundation won't list it.
-- **IPCam Webcam size:** fixed at 640x480 at 30 fps for now.
+- **IPCam Webcam size:** fixed at 640x480 at 30 fps for now. The zoom is cut from the camera's full picture first, so up to about 2x on a 1080p camera loses no detail.
 
 ## Build from source
 
@@ -78,7 +99,7 @@ build.bat
 
 The Windows 11 camera is a Media Foundation media source. Windows' Frame Server service loads it for the camera that `MFCreateVirtualCamera` creates, and it reads frames from shared memory that the app writes (`app\win11cam.py`). Its structure follows [smourier/VCamSample](https://github.com/smourier/VCamSample) (MIT), rewritten in plain COM so that it builds with llvm-mingw.
 
-To run from source, use `python app\app.py`.
+To run from source, use `python app\app.py`. `python app\camera_list.py` prints every camera with its modes; `python app\app.py --all-cameras` also offers virtual cameras as a source, for testing.
 
 ## Measure your own camera
 
@@ -93,6 +114,7 @@ python tools\latency_test.py --backend opencv1t --period 0.05 --layout 450,384,3
 - **`calib_view.py`** shows a grid of codes on display 1 and prints which ones the camera can see. Use it to place the test code with `--layout x,y,size`.
 - **`latency_test.py`** flips an ArUco code every 50 ms on that screen, reads it back from the camera, and writes `runs\<label>\summary.json` plus a side-by-side video. Both times come from the same PC clock, so no sync is needed.
 - **Backends:** `opencv` (default threads), `opencv1t` (1 thread), and `dshow --dev N`, which reads a webcam device such as the virtual camera while the app runs.
+- **`usb_latency_test.py`** measures the USB path without a camera (see above).
 - **`live_view.py`** is a minimal low-delay viewer. **`vcam_register.py`** registers or unregisters a DirectShow camera DLL for the current user.
 
 ## License
