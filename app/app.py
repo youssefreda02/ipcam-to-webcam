@@ -596,6 +596,7 @@ class App:
         self.closing = False
         self.last_step = 0.0
         self.tick_id = None
+        self.report_busy = False
         self.zoom = zoom_factor(self.cfg.get("zoom_level", 1.0))
         self.cx, self.cy = self.cfg["cx"], self.cfg["cy"]
 
@@ -996,6 +997,9 @@ class App:
         threading.Thread(target=work, daemon=True).start()
 
     def save_report(self) -> None:
+        if self.report_busy:       # one report at a time, even if the camera driver hangs
+            return
+        self.report_busy = True
         self.notice = ("Writing the report ...", ACCENT, time.perf_counter() + 10)
         threading.Thread(target=self._write_report, args=(self.report_text(),), daemon=True).start()
 
@@ -1014,6 +1018,8 @@ class App:
         except Exception as e:
             log(f"report failed: {reason_of(e)}")
             self.notice = (f"Could not save the report ({reason_of(e)}).", BAD, time.perf_counter() + NOTICE_SECS)
+        finally:
+            self.report_busy = False
 
     @staticmethod
     def engine_lines(title: str, b) -> list[str]:
@@ -1112,7 +1118,7 @@ class App:
         if b is None:
             return "is not running"
         p = b.problem
-        if b.state == "live" and b.black and not b.worked:
+        if b.state == "live" and b.black:
             return "shows only black: something may cover the lens, or another program holds the camera"
         if b.state == "live":
             return "is starting"
@@ -1143,17 +1149,22 @@ class App:
                     ACCENT, blocked)
         def live(b) -> bool:
             return b is not None and b.state == "live" and now - b.last_frame_t < 2
+        dark = ("Dark picture: the camera sends an (almost) black picture. Something may cover the lens, or "
+                "another program holds the camera. If the room is dark, turn on a light.")
         if shown is not None and shown is c and live(c):
+            if c.black:
+                return dark, ACCENT, blocked
             where = f"from {self.cfg.get('ip')}" if not c.usb else f"camera {c.src_size[0]}x{c.src_size[1]}"
             text = f"LIVE   {c.fps:4.1f} fps   {where}\nIn your webcam app, pick the camera \"{CAM_NAME}\"."
-            if c.black:
-                text += "\nThe picture is very dark. If the room is dark, turn on a light; otherwise check the lens."
-            elif c.fps and c.fps < 24 and c.frames > 60:
+            if c.fps and c.fps < 24 and c.frames > 60:
                 text += f"\nThe camera sends only {c.fps:.0f} pictures a second. More light usually helps."
-            return text, OK if not c.black else ACCENT, blocked
+            return text, OK, blocked
         if shown is not None and shown is o and live(o):
+            if o.black:
+                return dark + f"\n({spec_label(self.other)} is shown; {spec_label(self.chosen)} " \
+                    f"{self.why_text(self.chosen, c)}.)", ACCENT, blocked
             head = f"Showing {spec_label(self.other)} for now ({o.fps:.0f} fps): "
-            if c is not None and c.state == "live" and not (c.black and not c.worked):
+            if c is not None and c.state == "live" and not c.black:
                 return head + f"{spec_label(self.chosen)} is starting and takes over once its picture is steady.", \
                     ACCENT, blocked
             return head + f"{spec_label(self.chosen)} {self.why_text(self.chosen, c)}.", ACCENT, blocked

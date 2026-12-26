@@ -35,6 +35,7 @@ BLACK_SECS = 1.0         # black for this long = "the picture is black"
 FIRST_FRAME_SECS = 4.0   # how long a newly opened mode may take for its first frame
 PROBE_SECS = 1.2         # then how long its frame rate is measured
 RETRY_SECS = 2.0         # pause before trying the camera again
+EARLY_SECS = 60.0        # a mode that dies twice this soon after opening is set aside for this run
 PROBLEMS = {"unplugged": "camera not connected", "busy": "no picture in any mode (in use by another app?)",
             "blocked": "blocked by Windows camera privacy settings", "nopicture": "camera stopped sending pictures",
             "notfound": "Wi-Fi camera not found", "noanswer": "Wi-Fi camera did not answer"}
@@ -156,11 +157,14 @@ class Bridge:
         self.mode = None             # USB: (w, h, fps, fourcc) asked for
         self.got = None              # USB: (w, h, fourcc) read back from the first real frame
         self.dead: set = set()       # USB modes that opened but gave no picture
+        self.set_aside: set = set()  # USB modes that died twice soon after opening: not used again this run
+        self._early: dict = {}       # mode -> how often it died within EARLY_SECS of opening
         self.history: list[str] = [] # attempts and problems, fixed texts only (for the report)
         self.output = output         # feed the webcams? (only the camera that is shown)
         self.worked = worked         # has shown a real picture for STEADY seconds (now or before)
         self.last_good = 0.0         # perf_counter time of the last good frame
         self.good_since = 0.0        # start of the current run of good frames (no gap over GAP)
+        self.last_bright = 0.0       # perf_counter time of the last frame that was not black
         self._real_since = self._real_last = 0.0
         self.black = False           # the picture has been black for BLACK_SECS
         self._black_since = 0.0
@@ -186,7 +190,7 @@ class Bridge:
         self.log(msg)
 
     def seen(self) -> Seen:
-        return sw.Seen(self.last_good, self.good_since)
+        return sw.Seen(self.last_good, self.good_since, self.last_bright)
 
     # ------------------------------------------------------------------
     def start(self) -> None:
@@ -294,6 +298,7 @@ class Bridge:
             self._real_since = 0.0
         else:
             self._black_since, self.black = 0.0, False
+            self.last_bright = now
             if not self._real_since or now - self._real_last > sw.GAP:
                 self._real_since = now
             self._real_last = now
@@ -471,10 +476,11 @@ class Bridge:
 
     def _open_usb(self, cv2, index: int, modes):
         tries = self.mode_list(modes)
-        fresh = [m for m in tries if m not in self.dead]
+        usable = [m for m in tries if m not in self.set_aside] or tries
+        fresh = [m for m in usable if m not in self.dead]
         if not fresh:              # every mode failed once: the camera may have been busy, start over
             self.dead.clear()
-            fresh = tries
+            fresh = usable
         dark, have_dark = None, False
         for m in fresh:
             if self.stop_evt.is_set():
@@ -542,6 +548,7 @@ class Bridge:
                 self.stop_evt.wait(RETRY_SECS)
                 continue
             self.mode, self.got = m, got
+            opened = time.perf_counter()
             try:
                 why = self._pump(cv2, cap, 3)     # 3 failed reads (DirectShow waits ~1 s each)
             except Exception as e:
@@ -556,6 +563,11 @@ class Bridge:
                 self._fail("blocked", camera_list.privacy_block())
             else:
                 self._fail("nopicture", f'"{name}" stopped sending pictures', why)
+                if time.perf_counter() - opened < EARLY_SECS:     # the mode itself may be the trouble
+                    self._early[m] = self._early.get(m, 0) + 1
+                    if self._early[m] >= 2 and m not in self.set_aside:
+                        self.set_aside.add(m)
+                        self.note(f"{mode_label(m)} died twice soon after opening: set aside, next mode down")
             self.stop_evt.wait(1)
 
 
